@@ -707,7 +707,7 @@ test("pairing codes are single-use, security headers are applied, and malformed 
         headers: { Authorization: `Bearer ${token}` },
       });
       const code = await codeRes.json();
-      assert.match(code, /^[a-f0-9]{8}$/);
+      assert.match(code, /^[a-z]{8}$/);
 
       const redeem1 = await fetch(`${baseUrl}/token/json/2/device/new`, {
         method: "POST",
@@ -739,7 +739,7 @@ test("pairing codes are single-use, security headers are applied, and malformed 
   );
 });
 
-test("tablet pairing handshake exchanges device token for user token, enables discovery/sync, and revokes on unpair", async () => {
+test("tablet pairing handshake matches upstream ddvk/rmfakecloud claims, discovery, sync v3/v4, and unpair revocation", async () => {
   await withServer(
     {
       jwtSecret: "test-secret-key-with-more-than-32-chars!!",
@@ -753,11 +753,12 @@ test("tablet pairing handshake exchanges device token for user token, enables di
       });
       const adminToken = await loginRes.text();
 
-      // 1. Generate 8-char code and submit formatted (uppercase + hyphen) via text/plain
+      // 1. Generate 8-letter code (a-z) and submit formatted (uppercase + hyphen) via text/plain
       const codeRes = await fetch(`${baseUrl}/ui/api/newcode`, {
         headers: { Authorization: `Bearer ${adminToken}` },
       });
       const code = (await codeRes.json()) as string;
+      assert.match(code, /^[a-z]{8}$/);
       const formattedCode = `${code.slice(0, 4).toUpperCase()}-${code.slice(4).toUpperCase()}`;
 
       const devRes = await fetch(`${baseUrl}/token/json/2/device/new`, {
@@ -773,6 +774,28 @@ test("tablet pairing handshake exchanges device token for user token, enables di
       const deviceJwt = await devRes.text();
       assert.equal(deviceJwt.split(".").length, 3);
 
+      // Verify exact upstream DeviceClaims structure (kid=1, auth0-userid, device-desc, device-id, aud=api, no exp)
+      const devHeader = JSON.parse(
+        Buffer.from(deviceJwt.split(".")[0], "base64url").toString("utf8")
+      ) as { kid?: string; alg?: string };
+      assert.equal(devHeader.alg, "HS256");
+      assert.equal(devHeader.kid, "1");
+      const devPayload = JSON.parse(
+        Buffer.from(deviceJwt.split(".")[1], "base64url").toString("utf8")
+      ) as Record<string, unknown>;
+      assert.equal(devPayload["auth0-userid"], "admin");
+      assert.equal(devPayload["device-desc"], "reMarkable Paper Pro");
+      assert.equal(devPayload["device-id"], "rm-pair-test-01");
+      assert.equal(devPayload.aud, "api");
+      assert.equal(devPayload.exp, undefined);
+
+      // Device status endpoint confirms active pairing (200)
+      const statusPairedRes = await fetch(`${baseUrl}/token/json/2/device/status`, {
+        headers: { Authorization: `Bearer ${deviceJwt}` },
+      });
+      assert.equal(statusPairedRes.status, 200);
+      assert.equal(((await statusPairedRes.json()) as { paired: boolean }).paired, true);
+
       // 2. Raw device token must be blocked from accessing UI or sync endpoints directly
       const rawUiBlocked = await fetch(`${baseUrl}/ui/api/documents`, {
         headers: { Authorization: `Bearer ${deviceJwt}` },
@@ -784,7 +807,7 @@ test("tablet pairing handshake exchanges device token for user token, enables di
       });
       assert.equal(rawSyncBlocked.status, 401);
 
-      // 3. Exchange device token for user token via /token/json/2/user/new
+      // 3. Exchange device token for upstream-compatible UserClaims via /token/json/2/user/new
       const userTokRes = await fetch(`${baseUrl}/token/json/2/user/new`, {
         method: "POST",
         headers: { Authorization: `Bearer ${deviceJwt}` },
@@ -792,16 +815,34 @@ test("tablet pairing handshake exchanges device token for user token, enables di
       assert.equal(userTokRes.status, 200);
       const tabletUserJwt = await userTokRes.text();
       assert.equal(tabletUserJwt.split(".").length, 3);
+      const userHeader = JSON.parse(
+        Buffer.from(tabletUserJwt.split(".")[0], "base64url").toString("utf8")
+      ) as { kid?: string };
+      assert.equal(userHeader.kid, "1");
+      const userPayload = JSON.parse(
+        Buffer.from(tabletUserJwt.split(".")[1], "base64url").toString("utf8")
+      ) as Record<string, any>;
+      assert.equal(userPayload.iss, "rM WebApp");
+      assert.equal(userPayload.version, 10);
+      assert.equal(userPayload.level, "connect");
+      assert.equal(userPayload.tectonic, "eu");
+      assert.equal(userPayload["device-id"], "rm-pair-test-01");
+      assert.equal(userPayload["device-desc"], "reMarkable Paper Pro");
+      assert.equal(userPayload["auth0-profile"]?.UserID, "admin");
+      assert.equal(userPayload["auth0-profile"]?.EmailVerified, true);
+      assert.match(String(userPayload.scopes || ""), /sync:tortoise/);
+      assert.ok(userPayload.jti);
+      assert.ok(typeof userPayload.nbf === "number");
 
-      // 4. Discovery & service host endpoints work for xochitl / rmapi
+      // 4. Discovery & wildcard service host endpoints match upstream lowercase/PascalCase schemas
       const discoveryRes = await fetch(`${baseUrl}/discovery/v1/endpoints`);
       assert.equal(discoveryRes.status, 200);
       const discovery = (await discoveryRes.json()) as {
-        DocumentStorage: string;
-        Webapp: string;
+        notifications: string;
+        webapp: string;
       };
-      assert.ok(discovery.DocumentStorage);
-      assert.ok(discovery.Webapp);
+      assert.ok(discovery.notifications);
+      assert.ok(discovery.webapp);
 
       const serviceRes = await fetch(`${baseUrl}/service/json/1/document-storage`);
       assert.equal(serviceRes.status, 200);
@@ -809,21 +850,54 @@ test("tablet pairing handshake exchanges device token for user token, enables di
       assert.equal(serviceBody.Status, "OK");
       assert.ok(serviceBody.Host);
 
-      // 5. Tablet user token reads Sync v3/v4 root, root hash blob, and document-storage docs
-      const syncRootRes = await fetch(`${baseUrl}/sync/v3/root`, {
+      const blobSvcRes = await fetch(`${baseUrl}/service/json/1/blob-storage`);
+      assert.equal(blobSvcRes.status, 200);
+      const blobSvcBody = (await blobSvcRes.json()) as { Status: string; Host: string };
+      assert.equal(blobSvcBody.Status, "OK");
+      assert.ok(blobSvcBody.Host.startsWith("https://"));
+
+      const analyticsRes = await fetch(`${baseUrl}/analytics/v2/events`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ event: "pair" }),
+      });
+      assert.equal(analyticsRes.status, 201);
+
+      // 5. Tablet user token reads Sync v3/v4 root (with CRC32C header on v4), root hash blob, integrations & docs
+      const syncV3Res = await fetch(`${baseUrl}/sync/v3/root`, {
         headers: { Authorization: `Bearer ${tabletUserJwt}` },
       });
-      assert.equal(syncRootRes.status, 200);
-      const syncRoot = (await syncRootRes.json()) as { hash: string; schemaVersion: number };
-      assert.match(syncRoot.hash, /^[a-f0-9]{64}$/);
-      assert.equal(syncRoot.schemaVersion, 4);
+      assert.equal(syncV3Res.status, 200);
+      const syncV3 = (await syncV3Res.json()) as { hash: string; generation: number };
+      assert.match(syncV3.hash, /^[a-f0-9]{64}$/);
+      assert.equal(syncV3.generation, 1);
 
-      const rootBlobRes = await fetch(`${baseUrl}/sync/v4/files/${syncRoot.hash}`, {
+      const syncV4Res = await fetch(`${baseUrl}/sync/v4/root`, {
+        headers: { Authorization: `Bearer ${tabletUserJwt}` },
+      });
+      assert.equal(syncV4Res.status, 200);
+      assert.match(syncV4Res.headers.get("x-goog-hash") || "", /^crc32c=[A-Za-z0-9+/=]+$/);
+      const syncV4 = (await syncV4Res.json()) as {
+        hash: string;
+        generation: number;
+        schemaVersion: number;
+      };
+      assert.equal(syncV4.hash, syncV3.hash);
+      assert.equal(syncV4.schemaVersion, 3);
+
+      const rootBlobRes = await fetch(`${baseUrl}/sync/v3/files/${syncV3.hash}`, {
         headers: { Authorization: `Bearer ${tabletUserJwt}` },
       });
       assert.equal(rootBlobRes.status, 200);
+      assert.match(rootBlobRes.headers.get("x-goog-hash") || "", /^crc32c=[A-Za-z0-9+/=]+$/);
       const rootIndexText = await rootBlobRes.text();
       assert.ok(rootIndexText.startsWith("3\n"));
+
+      const intgRes = await fetch(`${baseUrl}/integrations/v2/instances`, {
+        headers: { Authorization: `Bearer ${tabletUserJwt}` },
+      });
+      assert.equal(intgRes.status, 200);
+      assert.deepEqual(await intgRes.json(), { integrations: [] });
 
       const docsRes = await fetch(`${baseUrl}/document-storage/json/2/docs`, {
         headers: { Authorization: `Bearer ${tabletUserJwt}` },
@@ -831,12 +905,18 @@ test("tablet pairing handshake exchanges device token for user token, enables di
       assert.equal(docsRes.status, 200);
       assert.ok(Array.isArray(await docsRes.json()));
 
-      // 6. Removing paired device revokes existing tablet user token and refresh requests
-      const delDevRes = await fetch(`${baseUrl}/ui/api/devices/rm-pair-test-01`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${adminToken}` },
+      // 6. Explicit tablet unpair via /token/json/2/device/delete returns 204 and revokes access + HTTP 410 on device/status
+      const delDevRes = await fetch(`${baseUrl}/token/json/2/device/delete`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${deviceJwt}` },
       });
-      assert.equal(delDevRes.status, 200);
+      assert.equal(delDevRes.status, 204);
+
+      const statusUnpairedRes = await fetch(`${baseUrl}/token/json/2/device/status`, {
+        headers: { Authorization: `Bearer ${deviceJwt}` },
+      });
+      assert.equal(statusUnpairedRes.status, 410);
+      assert.equal(((await statusUnpairedRes.json()) as { paired: boolean }).paired, false);
 
       const revokedSyncRes = await fetch(`${baseUrl}/sync/v3/root`, {
         headers: { Authorization: `Bearer ${tabletUserJwt}` },

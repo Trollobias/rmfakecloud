@@ -559,7 +559,7 @@ test("paired devices persist across restarts, enforce owner isolation, and suppo
         });
         assert.equal(codeRes.status, 200);
         const code = (await codeRes.json()) as string;
-        assert.match(code, /^[a-f0-9]{8}$/);
+        assert.match(code, /^[a-z]{8}$/);
 
         const pairRes = await fetch(`${baseUrl}/token/json/2/device/new`, {
           method: "POST",

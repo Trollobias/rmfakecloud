@@ -36,6 +36,10 @@ const HOST = "0.0.0.0";
 const COOKIE_NAME = ".Authrmfakecloud";
 const WEB_USAGE = "web";
 const JWT_ISSUER = "rmFake WEB";
+const RM_WEBAPP_ISSUER = "rM WebApp";
+const RM_API_AUDIENCE = "api";
+const RM_TOKEN_VERSION = 10;
+const PAIRING_CODE_ALPHABET = "abcdefghijklmnopqrstuvwxyz";
 const ADMIN_ROLE = "Admin";
 const PAIRING_CODE_TTL_MS = 10 * 60 * 1000;
 const MAX_FOLDER_DEPTH = 20;
@@ -43,7 +47,37 @@ const MAX_NAME_LENGTH = 180;
 const ALLOWED_EXTENSIONS = new Set([".pdf", ".epub", ".rmdoc", ".zip"]);
 const ALLOWED_PROVIDERS = new Set(["webdav", "ftp", "dropbox", "webhook", "ics"]);
 
-function resolveJwtSecret(): string {
+function generatePairingCode(): string {
+  let out = "";
+  for (let i = 0; i < 8; i += 1) {
+    out += PAIRING_CODE_ALPHABET[crypto.randomInt(PAIRING_CODE_ALPHABET.length)];
+  }
+  return out;
+}
+
+const CRC32C_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let crc = i;
+    for (let j = 0; j < 8; j += 1) {
+      crc = (crc & 1) !== 0 ? (crc >>> 1) ^ 0x82f63b78 : crc >>> 1;
+    }
+    table[i] = crc >>> 0;
+  }
+  return table;
+})();
+
+function computeCrc32cBase64(buf: Buffer): string {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc = CRC32C_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  const out = Buffer.alloc(4);
+  out.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 0);
+  return out.toString("base64");
+}
+
+function resolveJwtSecret(dataDir?: string): string {
   const configured = (process.env.JWT_SECRET_KEY || "").trim();
   if (process.env.NODE_ENV === "production") {
     if (configured.length < 32) {
@@ -55,6 +89,23 @@ function resolveJwtSecret(): string {
   }
   if (configured.length >= 32) {
     return configured;
+  }
+  if (dataDir) {
+    const keyPath = path.join(dataDir, "state", "jwt.key");
+    try {
+      if (fs.existsSync(keyPath)) {
+        const saved = fs.readFileSync(keyPath, "utf8").trim();
+        if (saved.length >= 32) {
+          return saved;
+        }
+      }
+      const generated = crypto.randomBytes(32).toString("hex");
+      fs.mkdirSync(path.dirname(keyPath), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(keyPath, `${generated}\n`, { mode: 0o600 });
+      return generated;
+    } catch {
+      // fall through to ephemeral key if state dir is unavailable
+    }
   }
   return crypto.randomBytes(32).toString("hex");
 }
@@ -124,10 +175,44 @@ interface WebClaims {
   iss?: string;
 }
 
+interface UpstreamDeviceClaims {
+  "auth0-userid"?: string;
+  "device-desc"?: string;
+  "device-id"?: string;
+  scopes?: string;
+  // Legacy compatibility fields
+  UserID?: string;
+  deviceID?: string;
+  DeviceID?: string;
+  deviceDesc?: string;
+  tokenType?: string;
+  aud?: string | string[];
+  iss?: string;
+}
+
+interface UpstreamUserClaims {
+  "auth0-profile"?: {
+    UserID?: string;
+    Email?: string;
+    Name?: string;
+    [key: string]: unknown;
+  };
+  "device-desc"?: string;
+  "device-id"?: string;
+  scopes?: string;
+  version?: number;
+  level?: string;
+  tectonic?: string;
+  iss?: string;
+  sub?: string;
+  aud?: string | string[];
+}
+
 interface AuthedRequest extends Request {
   userClaims?: WebClaims;
   currentUser?: UserRecord;
   authSource?: "bearer" | "cookie" | "header" | "basic";
+  deviceId?: string;
 }
 
 function hashPassword(password: string): string {
@@ -507,6 +592,30 @@ function getRequestHost(req: Request): string {
   return String(raw).split(",")[0].trim().toLowerCase();
 }
 
+function resolveCloudHost(req: Request): { cloudHost: string; storageUrl: string } {
+  const envStorage = (process.env.STORAGE_URL || "").trim();
+  if (envStorage) {
+    try {
+      const parsed = new URL(envStorage);
+      if ((parsed.protocol === "https:" || parsed.protocol === "http:") && parsed.host) {
+        const cleanHost = parsed.host.replace(/:443$/, "");
+        return {
+          cloudHost: cleanHost,
+          storageUrl: `${parsed.protocol}//${cleanHost}`,
+        };
+      }
+    } catch {
+      // fall through to request host
+    }
+  }
+  const reqHost = getRequestHost(req).replace(/:443$/, "");
+  const cloudHost = reqHost || "local.appspot.com";
+  return {
+    cloudHost,
+    storageUrl: `https://${cloudHost}`,
+  };
+}
+
 function parseHostFromOrigin(originOrReferer: string): string | null {
   try {
     return new URL(originOrReferer).host.toLowerCase();
@@ -532,7 +641,6 @@ export interface ServerOptions {
 }
 
 export function createApp(options: ServerOptions = {}) {
-  const JWT_SECRET = options.jwtSecret || resolveJwtSecret();
   const ENABLE_CSP_ENFORCE =
     options.enableCspEnforce ?? process.env.ENABLE_CSP_ENFORCE === "true";
   const ENABLE_X_FRAME_OPTIONS =
@@ -611,6 +719,9 @@ export function createApp(options: ServerOptions = {}) {
     });
     legacyImportSummary = runPendingLegacyImport() ?? null;
   }
+
+  const JWT_SECRET =
+    options.jwtSecret || resolveJwtSecret(store ? configuredDataDir.trim() : "");
 
   const AUTH_HEADER_NAME = (
     options.authHeaderName ||
@@ -1053,24 +1164,54 @@ export function createApp(options: ServerOptions = {}) {
     try {
       const decoded = jwt.verify(extracted.token, JWT_SECRET, {
         algorithms: ["HS256"],
-        audience: [WEB_USAGE, "rmapi"],
-        issuer: JWT_ISSUER,
-      }) as WebClaims & { tokenType?: string; DeviceID?: string };
+      }) as Partial<WebClaims & UpstreamUserClaims & UpstreamDeviceClaims>;
 
-      if (decoded.tokenType === "device") {
+      const audList = Array.isArray(decoded.aud)
+        ? decoded.aud
+        : typeof decoded.aud === "string"
+          ? [decoded.aud]
+          : [];
+
+      const isWebToken =
+        decoded.iss === JWT_ISSUER &&
+        audList.includes(WEB_USAGE) &&
+        typeof decoded.UserID === "string" &&
+        decoded.tokenType !== "device";
+
+      const isUpstreamTabletUserToken =
+        decoded.iss === RM_WEBAPP_ISSUER &&
+        decoded.version === RM_TOKEN_VERSION &&
+        typeof decoded["auth0-profile"]?.UserID === "string" &&
+        decoded["auth0-profile"].UserID.length > 0;
+
+      const isLegacyTabletUserToken =
+        decoded.iss === JWT_ISSUER &&
+        audList.includes("rmapi") &&
+        typeof decoded.UserID === "string" &&
+        decoded.tokenType !== "device";
+
+      if (!isWebToken && !isUpstreamTabletUserToken && !isLegacyTabletUserToken) {
         res.status(401).json({ error: "Authentication required" });
         return;
       }
 
-      const user = users.get(decoded.UserID);
+      const rawUid = isUpstreamTabletUserToken
+        ? String(decoded["auth0-profile"]?.UserID || "").replace(/^auth0\|/, "")
+        : String(decoded.UserID || "");
+
+      const user = users.get(rawUid);
       if (!user) {
         res.status(401).json({ error: "Authentication required" });
         return;
       }
 
-      if (decoded.DeviceID) {
+      const devId = isUpstreamTabletUserToken
+        ? String(decoded["device-id"] || "")
+        : String(decoded.DeviceID || decoded["device-id"] || "");
+
+      if (devId) {
         const devices = Array.isArray(user.devices) ? user.devices : [];
-        if (!devices.some((d) => d.deviceId === decoded.DeviceID)) {
+        if (!devices.some((d) => d.deviceId === devId)) {
           res.status(401).json({ error: "Device has been unpaired" });
           return;
         }
@@ -1099,9 +1240,18 @@ export function createApp(options: ServerOptions = {}) {
         }
       }
 
-      req.userClaims = decoded;
+      req.userClaims = {
+        UserID: user.id,
+        BrowserID: typeof decoded.BrowserID === "string" ? decoded.BrowserID : devId || "tablet",
+        Email: user.email,
+        scopes: typeof decoded.scopes === "string" ? decoded.scopes : user.sync15 ? "sync15" : "",
+        Roles: user.isAdmin ? [ADMIN_ROLE] : ["User"],
+        aud: decoded.aud,
+        iss: decoded.iss,
+      };
       req.currentUser = user;
       req.authSource = extracted.source;
+      req.deviceId = devId || undefined;
       next();
     } catch {
       res.status(401).json({ error: "Authentication required" });
@@ -1336,28 +1486,25 @@ export function createApp(options: ServerOptions = {}) {
   });
 
   app.get("/discovery/v1/endpoints", (req, res) => {
-    const host = getRequestHost(req) || "localhost:3000";
+    const { cloudHost } = resolveCloudHost(req);
     res.json({
-      Notifications: host,
-      Webapp: host,
-      DocumentStorage: host,
-      MQTT: "",
+      notifications: cloudHost,
+      webapp: cloudHost,
     });
   });
 
   app.get("/discovery/v1/webapp", (req, res) => {
-    const host = getRequestHost(req) || "localhost:3000";
-    res.json({ Host: host, Status: "OK" });
+    const { cloudHost } = resolveCloudHost(req);
+    res.json({ Host: cloudHost, Status: "OK" });
   });
 
-  const serviceHostHandler = (req: Request, res: Response) => {
-    const host = getRequestHost(req) || "localhost:3000";
-    res.json({ Status: "OK", Host: host });
-  };
-  app.get("/service/json/1/document-storage", serviceHostHandler);
-  app.get("/service/json/1/notifications", serviceHostHandler);
-  app.get("/service/json/1/broadcast", serviceHostHandler);
-  app.get("/service/json/1/webapp", serviceHostHandler);
+  // Upstream ddvk/rmfakecloud wildcard service locator
+  app.get("/service/json/1/:service", (req, res) => {
+    const { cloudHost } = resolveCloudHost(req);
+    const svc = String(req.params.service || "").trim();
+    const host = svc === "blob-storage" ? `https://${cloudHost}` : cloudHost;
+    res.json({ Host: host, Status: "OK" });
+  });
 
   app.get("/settings/v1/beta", (_req, res) => {
     res.json({ enrolled: false, available: true });
@@ -1372,7 +1519,17 @@ export function createApp(options: ServerOptions = {}) {
   app.get("/mdm/v1/instruction", noInstruction);
   app.post("/mdm/v1/instruction/status", noInstruction);
 
-  // Device token pairing endpoint
+  // Tablet analytics & ping report endpoints (matching upstream ddvk/rmfakecloud)
+  app.post("/analytics/v2/events", (_req, res) => {
+    res.status(201).json({ message: "Success" });
+  });
+  const nullReport = (_req: Request, res: Response) => res.sendStatus(200);
+  app.post("/v1/reports", nullReport);
+  app.post("/v2/reports", nullReport);
+  app.post("/report/v1", nullReport);
+  app.post("/v2/events", nullReport);
+
+  // Device token pairing endpoint (matches upstream ddvk/rmfakecloud DeviceClaims)
   app.post(["/token/json/2/device/new", "/token/json/3/device/new"], (req, res) => {
     if (!checkRateLimit(req, res, "pairing")) return;
     const bodyObj = req.body && typeof req.body === "object" ? req.body : {};
@@ -1380,7 +1537,7 @@ export function createApp(options: ServerOptions = {}) {
       .replace(/[\s-]+/g, "")
       .trim()
       .toLowerCase();
-    if (!/^[a-f0-9]{8}$/.test(code)) {
+    if (!/^[a-z0-9]{8}$/.test(code)) {
       console.warn("[pairing] Rejected device/new: malformed pairing code");
       res.sendStatus(400);
       return;
@@ -1407,7 +1564,7 @@ export function createApp(options: ServerOptions = {}) {
         .replace(/[^\w .-]+/g, "")
         .slice(0, 64) || "remarkable";
     const rawDevId =
-      String(bodyObj.deviceID || crypto.randomUUID())
+      String(bodyObj.deviceID || bodyObj.deviceId || crypto.randomUUID())
         .replace(/[^a-zA-Z0-9_-]+/g, "")
         .slice(0, 64) || crypto.randomUUID();
 
@@ -1428,106 +1585,240 @@ export function createApp(options: ServerOptions = {}) {
     user.devices = devices;
     persistUsers();
 
+    // Persistent device token matching upstream ddvk/rmfakecloud DeviceClaims:
+    // header kid="1", auth0-userid / device-desc / device-id / aud="api", no exp
     const token = jwt.sign(
       {
-        tokenType: "device",
-        deviceDesc: rawDesc,
-        deviceID: rawDevId,
-        UserID: entry.userId,
-        aud: "rmapi",
+        "auth0-userid": entry.userId,
+        "device-desc": rawDesc,
+        "device-id": rawDevId,
+        aud: RM_API_AUDIENCE,
       },
       JWT_SECRET,
-      { algorithm: "HS256", expiresIn: "365d" }
+      { algorithm: "HS256", keyid: "1", noTimestamp: true }
     );
+    console.log(`[pairing] device/new paired user=${entry.userId} device=${rawDevId} desc=${rawDesc}`);
     res.type("text/plain").send(token);
   });
 
-  // Exchange persistent device token for short-lived tablet user session token
-  const issueDeviceUserTokenHandler = (req: Request, res: Response) => {
-    const extracted = getAuthCredential(req);
-    if (!extracted || extracted.kind !== "jwt") {
-      res.status(401).json({ error: "Device bearer token required" });
-      return;
-    }
-    try {
-      const decoded = jwt.verify(extracted.token, JWT_SECRET, {
-        algorithms: ["HS256"],
-        audience: ["rmapi", WEB_USAGE],
-      }) as { UserID?: string; deviceID?: string; DeviceID?: string; deviceDesc?: string };
+  function extractDeviceIdentityFromToken(
+    token: string,
+    allowOfflineExpiredRefresh: boolean
+  ): { uid: string; devId: string; devDesc: string } | null {
+    const decoded = jwt.verify(token, JWT_SECRET, {
+      algorithms: ["HS256"],
+      ignoreExpiration: allowOfflineExpiredRefresh,
+    }) as Partial<UpstreamDeviceClaims & UpstreamUserClaims & WebClaims>;
 
-      const uid = String(decoded.UserID || "");
-      const user = users.get(uid);
-      if (!user) {
-        res.status(401).json({ error: "User not found" });
+    const audList = Array.isArray(decoded.aud)
+      ? decoded.aud
+      : typeof decoded.aud === "string"
+        ? [decoded.aud]
+        : [];
+
+    // 1. Upstream DeviceClaims (aud: "api", auth0-userid)
+    if (
+      audList.includes(RM_API_AUDIENCE) &&
+      typeof decoded["auth0-userid"] === "string" &&
+      decoded["auth0-userid"].length > 0
+    ) {
+      return {
+        uid: decoded["auth0-userid"].replace(/^auth0\|/, ""),
+        devId: String(decoded["device-id"] || ""),
+        devDesc: String(decoded["device-desc"] || "remarkable"),
+      };
+    }
+
+    // 2. Upstream UserClaims (on /refresh or status probe)
+    if (
+      allowOfflineExpiredRefresh &&
+      decoded.iss === RM_WEBAPP_ISSUER &&
+      decoded.version === RM_TOKEN_VERSION &&
+      typeof decoded["auth0-profile"]?.UserID === "string"
+    ) {
+      return {
+        uid: decoded["auth0-profile"].UserID.replace(/^auth0\|/, ""),
+        devId: String(decoded["device-id"] || ""),
+        devDesc: String(decoded["device-desc"] || "remarkable"),
+      };
+    }
+
+    // 3. Legacy rmapi token compatibility
+    if (audList.includes("rmapi") && typeof decoded.UserID === "string") {
+      return {
+        uid: decoded.UserID.replace(/^auth0\|/, ""),
+        devId: String(decoded.deviceID || decoded.DeviceID || decoded["device-id"] || ""),
+        devDesc: String(decoded.deviceDesc || decoded["device-desc"] || "remarkable"),
+      };
+    }
+
+    return null;
+  }
+
+  // Exchange persistent device token (or still-paired tablet token on /refresh) for upstream-compatible UserClaims JWT
+  const createDeviceUserTokenHandler =
+    (allowOfflineExpiredRefresh: boolean) => (req: Request, res: Response) => {
+      const extracted = getAuthCredential(req);
+      if (!extracted || extracted.kind !== "jwt") {
+        res.status(401).json({ error: "Device bearer token required" });
         return;
       }
-
-      const devId = String(decoded.deviceID || decoded.DeviceID || "");
-      if (devId) {
-        const devices = Array.isArray(user.devices) ? user.devices : [];
-        if (!devices.some((d) => d.deviceId === devId)) {
-          res.status(401).json({ error: "Device is no longer paired" });
+      try {
+        const identity = extractDeviceIdentityFromToken(
+          extracted.token,
+          allowOfflineExpiredRefresh
+        );
+        if (!identity || !identity.uid) {
+          res.status(401).json({ error: "Invalid device token" });
           return;
         }
-      }
 
-      const userToken = jwt.sign(
-        {
-          UserID: user.id,
-          Email: user.email,
-          DeviceID: devId,
-          scopes: "sync15 auth:sync",
-          Roles: user.isAdmin ? [ADMIN_ROLE] : ["User"],
-          "auth0-profile": {
-            Email: user.email,
-            UserID: user.id,
-          },
-        },
-        JWT_SECRET,
-        {
-          algorithm: "HS256",
-          expiresIn: "24h",
-          issuer: JWT_ISSUER,
-          audience: ["rmapi"],
-          subject: user.id,
+        const user = users.get(identity.uid);
+        if (!user) {
+          res.status(401).json({ error: "User not found" });
+          return;
         }
-      );
-      res.type("text/plain").send(userToken);
-    } catch {
-      res.status(401).json({ error: "Invalid device token" });
-    }
-  };
 
-  app.post("/token/json/2/user/new", issueDeviceUserTokenHandler);
-  app.post("/token/json/2/user/refresh", issueDeviceUserTokenHandler);
-  app.post("/token/json/3/user/new", issueDeviceUserTokenHandler);
+        const devId = identity.devId;
+        if (allowOfflineExpiredRefresh && !devId) {
+          res.status(401).json({ error: "Device identifier required" });
+          return;
+        }
+        if (devId) {
+          const devices = Array.isArray(user.devices) ? user.devices : [];
+          if (!devices.some((d) => d.deviceId === devId)) {
+            res.status(401).json({ error: "Device is no longer paired" });
+            return;
+          }
+        }
 
-  app.post("/token/json/2/device/unregister", (req, res) => {
+        const { storageUrl } = resolveCloudHost(req);
+        const scopes = [
+          "intgr",
+          "screenshare",
+          "docedit",
+          user.sync15 === false ? "sync:default" : "sync:tortoise",
+        ].join(" ");
+        const jti = Buffer.concat([
+          Buffer.from("rM-"),
+          crypto.randomBytes(3),
+          Buffer.from("/E"),
+        ]).toString("base64");
+        const nowIso = new Date().toISOString();
+
+        const userToken = jwt.sign(
+          {
+            "auth0-profile": {
+              UserID: user.id,
+              IsSocial: false,
+              Connection: "Username-Password-Authentication",
+              Name: user.email,
+              NickName: user.name || user.id,
+              GivenName: user.name || user.id,
+              FamilyName: "",
+              Email: `${user.email} (via ${storageUrl})`,
+              EmailVerified: true,
+              CreatedAt: user.createdAt,
+              UpdatedAt: nowIso,
+            },
+            "device-desc": identity.devDesc || "remarkable",
+            "device-id": devId,
+            scopes,
+            level: "connect",
+            tectonic: "eu",
+            version: RM_TOKEN_VERSION,
+          },
+          JWT_SECRET,
+          {
+            algorithm: "HS256",
+            keyid: "1",
+            expiresIn: (process.env.DEVICE_USER_TOKEN_TTL ||
+              "30d") as jwt.SignOptions["expiresIn"],
+            notBefore: 0,
+            issuer: RM_WEBAPP_ISSUER,
+            subject: user.id,
+            jwtid: jti,
+          }
+        );
+        console.log(`[pairing] user/new issued user=${user.id} device=${devId} scopes="${scopes}"`);
+        res.type("text/plain").send(userToken);
+      } catch {
+        res.status(401).json({ error: "Invalid device token" });
+      }
+    };
+
+  app.post("/token/json/2/user/new", createDeviceUserTokenHandler(false));
+  app.post("/token/json/2/user/refresh", createDeviceUserTokenHandler(true));
+  app.post("/token/json/3/user/new", createDeviceUserTokenHandler(false));
+
+  // Explicit pairing status probe for tablet offline-guard scripts:
+  // 200 = still paired, 410 = explicitly unpaired/removed, 401 = invalid token
+  app.get("/token/json/2/device/status", (req, res) => {
     const extracted = getAuthCredential(req);
     if (!extracted || extracted.kind !== "jwt") {
-      res.status(401).json({ error: "Device bearer token required" });
+      res.status(401).json({ paired: false, error: "Device bearer token required" });
       return;
     }
     try {
-      const decoded = jwt.verify(extracted.token, JWT_SECRET, {
-        algorithms: ["HS256"],
-        audience: ["rmapi", WEB_USAGE],
-      }) as { UserID?: string; deviceID?: string; DeviceID?: string };
-      const uid = String(decoded.UserID || "");
-      const devId = String(decoded.deviceID || decoded.DeviceID || "");
-      const user = users.get(uid);
-      if (user && devId && Array.isArray(user.devices)) {
-        const next = user.devices.filter((d) => d.deviceId !== devId);
-        if (next.length !== user.devices.length) {
-          user.devices = next;
-          persistUsers();
-        }
+      const identity = extractDeviceIdentityFromToken(extracted.token, true);
+      if (!identity) {
+        res.status(401).json({ paired: false, error: "Invalid device token" });
+        return;
       }
-      res.sendStatus(200);
+      const user = users.get(identity.uid);
+      if (!user || !identity.devId) {
+        res.status(410).json({ paired: false, reason: "unpaired" });
+        return;
+      }
+      const match = (Array.isArray(user.devices) ? user.devices : []).find(
+        (d) => d.deviceId === identity.devId
+      );
+      if (!match) {
+        res.status(410).json({ paired: false, reason: "unpaired" });
+        return;
+      }
+      res.json({
+        paired: true,
+        deviceId: match.deviceId,
+        deviceDesc: match.deviceDesc,
+        pairedAt: match.pairedAt,
+      });
     } catch {
-      res.status(401).json({ error: "Invalid device token" });
+      res.status(401).json({ paired: false, error: "Invalid device token" });
     }
   });
+
+  const unregisterDeviceHandler =
+    (successStatus: number) => (req: Request, res: Response) => {
+      const extracted = getAuthCredential(req);
+      if (!extracted || extracted.kind !== "jwt") {
+        res.status(401).json({ error: "Device bearer token required" });
+        return;
+      }
+      try {
+        const identity = extractDeviceIdentityFromToken(extracted.token, true);
+        if (!identity) {
+          res.status(401).json({ error: "Invalid device token" });
+          return;
+        }
+        const user = users.get(identity.uid);
+        if (user && identity.devId && Array.isArray(user.devices)) {
+          const next = user.devices.filter((d) => d.deviceId !== identity.devId);
+          if (next.length !== user.devices.length) {
+            user.devices = next;
+            persistUsers();
+          }
+        }
+        console.log(`[pairing] device/delete user=${identity.uid} device=${identity.devId}`);
+        res.sendStatus(successStatus);
+      } catch {
+        res.status(401).json({ error: "Invalid device token" });
+      }
+    };
+
+  app.post("/token/json/2/device/delete", unregisterDeviceHandler(204));
+  app.post("/token/json/3/device/delete", unregisterDeviceHandler(204));
+  app.post("/token/json/2/device/unregister", unregisterDeviceHandler(200));
 
   // UI API Router
   const uiApi = express.Router();
@@ -1728,7 +2019,7 @@ export function createApp(options: ServerOptions = {}) {
         pairingCodes.delete(k);
       }
     }
-    const code = crypto.randomBytes(4).toString("hex").toLowerCase();
+    const code = generatePairingCode();
     pairingCodes.set(code, { userId: uid, createdAt: now });
     persistPairingCodes();
     res.json(code);
@@ -3758,15 +4049,146 @@ export function createApp(options: ServerOptions = {}) {
     return { rootHash, blobs };
   }
 
-  app.get(["/sync/v2/root", "/sync/v3/root", "/sync/v4/root"], authMiddleware, (req: AuthedRequest, res) => {
-    const uid = req.currentUser!.id;
+  const syncUploadedBlobs = new Map<string, Map<string, Buffer>>();
+  const syncRootOverrides = new Map<string, { hash: string; generation: number }>();
+
+  function getUserSyncState(uid: string) {
     const snap = buildUserSync15Snapshot(uid);
+    const override = syncRootOverrides.get(uid);
+    return {
+      hash: override?.hash || snap.rootHash,
+      generation: override?.generation || 1,
+      snap,
+      uploaded: syncUploadedBlobs.get(uid),
+    };
+  }
+
+  app.get(["/sync/v2/root", "/sync/v3/root"], authMiddleware, (req: AuthedRequest, res) => {
+    const uid = req.currentUser!.id;
+    const state = getUserSyncState(uid);
     res.json({
-      hash: snap.rootHash,
-      generation: 1,
-      schemaVersion: 4,
+      hash: state.hash,
+      generation: state.generation,
     });
   });
+
+  app.get("/sync/v4/root", authMiddleware, (req: AuthedRequest, res) => {
+    const uid = req.currentUser!.id;
+    const state = getUserSyncState(uid);
+    const bodyBuf = Buffer.from(
+      JSON.stringify({
+        generation: state.generation,
+        hash: state.hash,
+        schemaVersion: 3,
+      }),
+      "utf8"
+    );
+    res.setHeader("x-goog-hash", `crc32c=${computeCrc32cBase64(bodyBuf)}`);
+    res.type("application/json").send(bodyBuf);
+  });
+
+  app.put("/sync/v3/root", authMiddleware, (req: AuthedRequest, res) => {
+    const uid = req.currentUser!.id;
+    const hash = String(req.body?.hash || "").trim();
+    const incomingGen = Number(req.body?.generation ?? 0);
+    if (!hash || !/^[a-fA-F0-9]{16,128}$/.test(hash)) {
+      res.status(400).json({ error: "Invalid root hash" });
+      return;
+    }
+    const current = syncRootOverrides.get(uid)?.generation ?? 1;
+    if (incomingGen > 0 && incomingGen !== current) {
+      res.sendStatus(412);
+      return;
+    }
+    const nextGeneration = current + 1;
+    syncRootOverrides.set(uid, { hash, generation: nextGeneration });
+    res.json({ generation: nextGeneration, hash });
+  });
+
+  app.post("/sync/v3/check-files", authMiddleware, (req: AuthedRequest, res) => {
+    const uid = req.currentUser!.id;
+    const files: unknown[] = Array.isArray(req.body?.files) ? req.body.files : [];
+    const state = getUserSyncState(uid);
+    const missingFiles: string[] = [];
+    for (const raw of files) {
+      const id = String(raw || "").trim();
+      if (!id) continue;
+      if (!state.uploaded?.has(id) && !state.snap.blobs.has(id)) {
+        missingFiles.push(id);
+      }
+    }
+    res.json({ missingFiles });
+  });
+
+  app.get("/sync/v3/missing", authMiddleware, (_req, res) => {
+    res.json({ hashes: [] });
+  });
+
+  app.post(
+    ["/sync/v2/signed-urls/downloads", "/api/v1/signed-urls/downloads"],
+    authMiddleware,
+    (req: AuthedRequest, res) => {
+      const relativePath = String(req.body?.relative_path || "").trim();
+      if (!relativePath || relativePath.includes("..") || relativePath.includes("/")) {
+        res.status(400).json({ error: "Invalid relative_path" });
+        return;
+      }
+      const { storageUrl } = resolveCloudHost(req);
+      const expires = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+      res.json({
+        method: "GET",
+        relative_path: relativePath,
+        url: `${storageUrl}/sync/v3/files/${encodeURIComponent(relativePath)}`,
+        expires,
+      });
+    }
+  );
+
+  app.post(
+    ["/sync/v2/signed-urls/uploads", "/api/v1/signed-urls/uploads"],
+    authMiddleware,
+    (req: AuthedRequest, res) => {
+      const relativePath = String(req.body?.relative_path || "").trim();
+      if (!relativePath || relativePath.includes("..") || relativePath.includes("/")) {
+        res.status(400).json({ error: "Invalid relative_path" });
+        return;
+      }
+      const { storageUrl } = resolveCloudHost(req);
+      const expires = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+      res.json({
+        method: "PUT",
+        relative_path: relativePath,
+        url: `${storageUrl}/sync/v3/files/${encodeURIComponent(relativePath)}`,
+        expires,
+        max_request_size: 7000000000,
+      });
+    }
+  );
+
+  app.post(
+    ["/sync/v2/sync-complete", "/api/v1/sync-complete"],
+    authMiddleware,
+    (req: AuthedRequest, res) => {
+      const uid = req.currentUser!.id;
+      const state = getUserSyncState(uid);
+      res.json({
+        id: crypto.randomUUID(),
+        generation: Number(req.body?.generation ?? state.generation),
+      });
+    }
+  );
+
+  app.post("/sync/reports/v1", authMiddleware, (_req, res) => {
+    res.sendStatus(200);
+  });
+
+  app.get(
+    ["/integrations/v1/", "/integrations/v2/instances"],
+    authMiddleware,
+    (_req, res) => {
+      res.json({ integrations: [] });
+    }
+  );
 
   app.get(
     ["/sync/v2/files/:hash", "/sync/v3/files/:hash", "/sync/v4/files/:hash"],
@@ -3774,22 +4196,63 @@ export function createApp(options: ServerOptions = {}) {
     (req: AuthedRequest, res) => {
       const uid = req.currentUser!.id;
       const hash = String(req.params.hash || "").trim();
-      const snap = buildUserSync15Snapshot(uid);
+      const state = getUserSyncState(uid);
+
       if (hash === "root") {
-        const rootBlob = snap.blobs.get(snap.rootHash);
+        const uploadedRoot = state.uploaded?.get(state.hash);
+        if (uploadedRoot) {
+          res.setHeader("x-goog-hash", `crc32c=${computeCrc32cBase64(uploadedRoot)}`);
+          res.type("application/octet-stream").send(uploadedRoot);
+          return;
+        }
+        const rootBlob = state.snap.blobs.get(state.hash);
         if (!rootBlob) {
           res.sendStatus(404);
           return;
         }
+        res.setHeader("x-goog-hash", `crc32c=${computeCrc32cBase64(rootBlob.data)}`);
         res.type(rootBlob.contentType).send(rootBlob.data);
         return;
       }
-      const hit = snap.blobs.get(hash);
+
+      const uploadedHit = state.uploaded?.get(hash);
+      if (uploadedHit) {
+        res.setHeader("x-goog-hash", `crc32c=${computeCrc32cBase64(uploadedHit)}`);
+        res.type("application/octet-stream").send(uploadedHit);
+        return;
+      }
+
+      const hit = state.snap.blobs.get(hash);
       if (!hit) {
         res.sendStatus(404);
         return;
       }
+      res.setHeader("x-goog-hash", `crc32c=${computeCrc32cBase64(hit.data)}`);
       res.type(hit.contentType).send(hit.data);
+    }
+  );
+
+  app.put(
+    ["/sync/v2/files/:hash", "/sync/v3/files/:hash", "/sync/v4/files/:hash"],
+    authMiddleware,
+    express.raw({ type: "*/*", limit: "100mb" }),
+    (req: AuthedRequest, res) => {
+      const uid = req.currentUser!.id;
+      const hash = String(req.params.hash || "").trim();
+      if (!hash || !/^[a-zA-Z0-9._-]{1,128}$/.test(hash)) {
+        res.status(400).json({ error: "Invalid blob hash" });
+        return;
+      }
+      const data = Buffer.isBuffer(req.body)
+        ? req.body
+        : Buffer.from(typeof req.body === "string" ? req.body : "", "utf8");
+      let userBlobs = syncUploadedBlobs.get(uid);
+      if (!userBlobs) {
+        userBlobs = new Map<string, Buffer>();
+        syncUploadedBlobs.set(uid, userBlobs);
+      }
+      userBlobs.set(hash, data);
+      res.sendStatus(200);
     }
   );
 

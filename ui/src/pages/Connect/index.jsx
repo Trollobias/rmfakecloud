@@ -38,6 +38,7 @@ export default function ConnectPage() {
   const [removing, setRemoving] = useState(false);
 
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+  const [copiedGuard, setCopiedGuard] = useState(false);
 
   const serverHost = useMemo(() => {
     if (typeof window === "undefined") return "<SERVER_IP>";
@@ -56,8 +57,10 @@ export default function ConnectPage() {
         "",
         "# 2. Allow writes on read-only OS 3.x+ / Paper Pro systems",
         "mount -o remount,rw /",
+        "# On Paper Pro, unmount overlay /etc so /etc/hosts survives reboot:",
+        "# umount -R /etc 2>/dev/null || true",
         "",
-        "# 3. Point reMarkable cloud hosts (OS 2.x + OS 3.x / Paper Pro) to your HTTPS server",
+        "# 3. Point reMarkable cloud hosts (matching ddvk/rmfakecloud-proxy) to your HTTPS server",
         `SERVER_TARGET="${serverHost}"`,
         'cat <<EOF >> /etc/hosts',
         "$SERVER_TARGET hwr-production-dot-remarkable-production.appspot.com",
@@ -65,11 +68,15 @@ export default function ConnectPage() {
         "$SERVER_TARGET local.appspot.com",
         "$SERVER_TARGET my.remarkable.com",
         "$SERVER_TARGET ping.remarkable.com",
-        "$SERVER_TARGET webapp-prod.cloud.remarkable.engineering",
         "$SERVER_TARGET internal.cloud.remarkable.com",
+        "$SERVER_TARGET eu.tectonic.remarkable.com",
+        "$SERVER_TARGET eu.internal.tctn.cloud.remarkable.com",
+        "$SERVER_TARGET webapp-prod.cloud.remarkable.engineering",
+        "$SERVER_TARGET backtrace-proxy.cloud.remarkable.engineering",
         "EOF",
         "",
-        "# 4. Tablets require HTTPS on port 443 (via reverse proxy). Trust your CA if self-signed:",
+        "# 4. Tablets require HTTPS on port 443 (via reverse proxy or rmfakecloud-proxy).",
+        "# Trust your CA if self-signed:",
         "# cp rmfakecloud.crt /usr/local/share/ca-certificates/rmfakecloud.crt && update-ca-certificates",
         "",
         "# 5. Restore read-only mode and restart the tablet UI",
@@ -77,6 +84,70 @@ export default function ConnectPage() {
         "systemctl restart xochitl",
       ].join("\n"),
     [serverHost]
+  );
+
+  const pairingGuardSnippet = useMemo(
+    () =>
+      [
+        "# Run on the tablet AFTER pairing to keep pairing when offline or on another Wi-Fi.",
+        "# Only clears pairing if you explicitly Unpair on the tablet or Remove in Connect Device.",
+        "mount -o remount,rw /",
+        "mkdir -p /usr/local/bin",
+        "",
+        "# 1. Back up your paired devicetoken",
+        "grep '^devicetoken=' /home/root/.config/remarkable/xochitl.conf | cut -d= -f2- > /home/root/.config/remarkable/devicetoken.rmfc",
+        "chmod 600 /home/root/.config/remarkable/devicetoken.rmfc",
+        "",
+        "# 2. Install guard script that restores devicetoken unless server confirms explicit unpair (HTTP 410)",
+        "cat <<'SCRIPT' > /usr/local/bin/rmfakecloud-keep-pairing.sh",
+        "#!/bin/sh",
+        "CONF=/home/root/.config/remarkable/xochitl.conf",
+        "BAK=/home/root/.config/remarkable/devicetoken.rmfc",
+        "[ -s \"$BAK\" ] || exit 0",
+        "CUR=$(grep '^devicetoken=' \"$CONF\" 2>/dev/null | cut -d= -f2-)",
+        "SAVED=$(cat \"$BAK\")",
+        "if [ -n \"$CUR\" ]; then",
+        "  [ \"$CUR\" != \"$SAVED\" ] && printf '%s\\n' \"$CUR\" > \"$BAK\"",
+        "  exit 0",
+        "fi",
+        "CODE=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 4 --max-time 6 -H \"Authorization: Bearer $SAVED\" https://my.remarkable.com/token/json/2/device/status 2>/dev/null || echo 000)",
+        "if [ \"$CODE\" = \"410\" ]; then",
+        "  rm -f \"$BAK\"",
+        "  exit 0",
+        "fi",
+        "if grep -q '^devicetoken=' \"$CONF\"; then",
+        "  sed -i \"s|^devicetoken=.*|devicetoken=$SAVED|\" \"$CONF\"",
+        "else",
+        "  printf '\\ndevicetoken=%s\\n' \"$SAVED\" >> \"$CONF\"",
+        "fi",
+        "systemctl restart xochitl",
+        "SCRIPT",
+        "chmod +x /usr/local/bin/rmfakecloud-keep-pairing.sh",
+        "",
+        "# 3. Watch xochitl.conf via systemd",
+        "cat <<'UNIT' > /etc/systemd/system/rmfakecloud-keep-pairing.service",
+        "[Unit]",
+        "Description=Preserve rmfakecloud pairing while offline",
+        "[Service]",
+        "Type=oneshot",
+        "ExecStart=/usr/local/bin/rmfakecloud-keep-pairing.sh",
+        "UNIT",
+        "cat <<'UNIT' > /etc/systemd/system/rmfakecloud-keep-pairing.path",
+        "[Unit]",
+        "Description=Watch xochitl.conf for accidental offline unpair",
+        "[Path]",
+        "PathModified=/home/root/.config/remarkable/xochitl.conf",
+        "[Install]",
+        "WantedBy=multi-user.target",
+        "UNIT",
+        "systemctl daemon-reload",
+        "systemctl enable --now rmfakecloud-keep-pairing.path",
+        "mount -o remount,ro /",
+        "",
+        "# To explicitly unpair while offline later, run:",
+        "# rm -f /home/root/.config/remarkable/devicetoken.rmfc",
+      ].join("\n"),
+    []
   );
 
   const generateCode = useCallback(async () => {
@@ -129,6 +200,16 @@ export default function ConnectPage() {
       setTimeout(() => setCopiedSnippet(false), 2000);
     } catch {
       toast.error("Copy failed. Select and copy the commands manually.");
+    }
+  };
+
+  const copyGuard = async () => {
+    try {
+      await navigator.clipboard.writeText(pairingGuardSnippet);
+      setCopiedGuard(true);
+      setTimeout(() => setCopiedGuard(false), 2000);
+    } catch {
+      toast.error("Copy failed. Select and copy the script manually.");
     }
   };
 
@@ -496,6 +577,51 @@ export default function ConnectPage() {
               <li className={`${styles.stepItem} ${styles.sectionDivider}`}>
                 <span className={`tabular-nums ${styles.stepNumber}`} aria-hidden="true">
                   4
+                </span>
+                <div className={styles.stepBody}>
+                  <div className={styles.stepHeading}>
+                    Keep pairing while offline or on another Wi-Fi
+                  </div>
+                  <p className={styles.stepText}>
+                    Device tokens from this server never expire on their own and
+                    are only revoked when you click <strong>Remove</strong> here
+                    or tap <strong>Unpair</strong> on the tablet. Because{" "}
+                    <code>xochitl</code> can still clear its local{" "}
+                    <code>devicetoken</code> if it hits a captive portal or
+                    unexpected offline error, install this optional tablet guard
+                    after pairing so pairing is restored unless this server
+                    explicitly confirms unpairing (<code>HTTP 410</code>).
+                  </p>
+
+                  <div className={styles.snippetWrap}>
+                    <div className={styles.snippetHeader}>
+                      <span className={styles.snippetLabel}>
+                        Offline Pairing Guard (Optional)
+                      </span>
+                      <Button
+                        variant="outline-secondary"
+                        size="sm"
+                        onClick={copyGuard}
+                        className="d-inline-flex align-items-center gap-2"
+                      >
+                        {copiedGuard ? (
+                          <BsCheck2 aria-hidden="true" />
+                        ) : (
+                          <BsClipboard aria-hidden="true" />
+                        )}
+                        <span>{copiedGuard ? "Copied" : "Copy Guard"}</span>
+                      </Button>
+                    </div>
+                    <pre className={styles.snippetPre}>
+                      <code>{pairingGuardSnippet}</code>
+                    </pre>
+                  </div>
+                </div>
+              </li>
+
+              <li className={`${styles.stepItem} ${styles.sectionDivider}`}>
+                <span className={`tabular-nums ${styles.stepNumber}`} aria-hidden="true">
+                  5
                 </span>
                 <div className={styles.stepBody}>
                   <div className={styles.stepHeading}>
