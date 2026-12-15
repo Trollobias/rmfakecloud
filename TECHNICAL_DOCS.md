@@ -18,6 +18,8 @@ system tokens, and fork customization guide for **rmfakecloud** and the
    - [Authentication Modes (`buildAuthHeaders` & `authMiddleware`)](#authentication-modes-buildauthheaders--authmiddleware)
    - [Fork Payload Customization (`pipeline.ts`)](#fork-payload-customization-pipelinets)
 3. [Storage, State Sync & Messaging Schema](#storage-state-sync--messaging-schema)
+   - [Canonical Data Root & Upstream Migration (`DATA_DIR` / `DATADIR`)](#canonical-data-root--upstream-migration-data_dir--datadir)
+   - [Document Tag Synchronization](#document-tag-synchronization)
    - [`rmfc_settings_v1` Schema](#rmfc_settings_v1-schema)
    - [`rmfc_push_status_v1` & `JOB_STATUS_UPDATE` Lifecycle](#rmfc_push_status_v1--job_status_update-lifecycle)
 4. [Server-Side Configuration & Security Guardrails](#server-side-configuration--security-guardrails)
@@ -204,6 +206,59 @@ adjust the default object inside `uploadPdfToRmfakecloud()`.
 
 ## Storage, State Sync & Messaging Schema
 
+### Canonical Data Root & Upstream Migration (`DATA_DIR` / `DATADIR`)
+
+`server.ts` (`resolveDefaultDataDir()`) resolves the persistent root
+explicitly at startup and logs its absolute path (`[startup] storage=...`):
+
+1. `DATA_DIR` or `DATADIR` environment variable (resolved via
+   `path.resolve()` so relative paths resolve cleanly).
+2. `/data` when present on disk (container / TrueNAS default).
+3. `./data` relative to `process.cwd()` when `/data` is absent.
+
+Inside the resolved root, `server/storage.ts` initializes `state/`
+(`users.json`, `docs.json`, `config.json`, `pairing-codes.json`,
+`passcode-resets.json`), `files/` (`<docId>.bin`, `<docId>.metadata`), and
+`tmp/`, clearing orphaned `*.tmp` files on boot and performing all writes
+atomically (`writeFile -> fsync -> rename`).
+
+When `LEGACY_IMPORT_ENABLED !== "false"`, `server/legacyImporter.ts` scans
+`LEGACY_DATA_DIR` (if configured) and auto-detects upstream
+`ddvk/rmfakecloud` layouts placed directly inside `DATA_DIR`:
+
+1. **Hidden `.userprofile` YAML Discovery (`users/<username>/.userprofile`):**
+   Dotfiles are never skipped when scanning user folders. Each `.userprofile`
+   is parsed with `js-yaml`, extracting `username`, bcrypt/scrypt password hash
+   (`$2a$` / `$2b$` / `$2y$` / `$2x$` preserved transparently alongside
+   `scrypt`), `email`, `admin` / `isAdmin`, `sync15`, and `integrations`.
+2. **Legacy v1 Format (`sync15: false`):** Reads `[UUID].metadata` +
+   `[UUID].zip` archives (and `trash/` subdirectories, mapping trashed entries
+   to `parentId: "trash"`). Embedded `.content` JSON provides `fileType` and
+   `tags`; `.pdf` / `.epub` payloads are extracted and magic-byte verified,
+   while `.rm` notebook archives remain `.zip` / `.rmdoc` payloads.
+3. **Sync 1.5 Hash-Tree (`users/<username>/sync/`):** Reads `sync/root` (or
+   `sync/root.schema` / `sync/index`) and walks the content-addressable root
+   index → document index → subfile blobs (`<hash>` or `<hash[0..1]>/<hash>`)
+   to reconstruct folders (`CollectionType`), titles (`visibleName`), `parent`,
+   `deleted` / `trash` state, `tags`, and `.pdf` / `.epub` / packaged `.rmdoc`
+   notebook payloads.
+4. **Verify-Then-Purge Invariant:** Every user, folder, and document is
+   written atomically and verified (file existence, non-zero byte size,
+   SHA-256 digest match, and valid `.metadata` / index JSON parse) before
+   unlinking legacy source files and pruning empty `sync/`, `trash/`,
+   `users/<username>/`, and `users/` folders. Any failed or corrupt item keeps
+   its legacy source files intact.
+
+### Document Tag Synchronization
+
+Tags extracted from upstream `.metadata` and `.content` entries are normalized
+via `normalizeTags()` (control-character stripped, trimmed, case-insensitively
+deduplicated, capped at `12` tags × `32` chars) and stored on `DocRecord.tags`
+and `<docId>.metadata`. Edits via **Documents** (`PATCH /ui/api/documents/:id/tags`),
+uploads (`POST /api/v1/upload`, `POST /ui/api/documents/upload`), and tablet
+sync (`GET /document-storage/json/2/docs`, `PUT /sync/v2/files/:docid/metadata`)
+stay synchronized atomically.
+
 ### `rmfc_settings_v1` Schema
 
 Persisted in `chrome.storage.local` with automatic `localStorage` fallback for
@@ -242,6 +297,9 @@ window `CustomEvent` for same-tab workbench views):
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
+| `DATA_DIR` / `DATADIR` | `/data` if present, else `./data` | Canonical persistent root (`state/`, `files/`, `tmp/`); relative paths resolve via `path.resolve()` |
+| `LEGACY_IMPORT_ENABLED` | `true` | Enables automatic verify-then-purge import of upstream `ddvk/rmfakecloud` data |
+| `LEGACY_DATA_DIR` | *(empty)* | Optional separate mount path for legacy upstream `data/` migration |
 | `PORT` | `3000` | HTTP listen port |
 | `JWT_SECRET_KEY` | *(required >= 32 chars in prod)* | `HS256` signing secret; production fails closed if weak or unset |
 | `USER` / `PASS` | *(empty)* | Optional seeded admin credentials; when unset, first-run `/setup` claims admin once |

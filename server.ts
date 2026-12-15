@@ -137,9 +137,17 @@ function hashPassword(password: string): string {
 
 function verifyPassword(password: string, stored: string): boolean {
   if (!stored || typeof stored !== "string") return false;
-  if (stored.startsWith("$2a$") || stored.startsWith("$2b$") || stored.startsWith("$2y$")) {
+  if (
+    stored.startsWith("$2a$") ||
+    stored.startsWith("$2b$") ||
+    stored.startsWith("$2y$") ||
+    stored.startsWith("$2x$")
+  ) {
     try {
-      const compatHash = stored.startsWith("$2y$") ? `$2a$${stored.slice(4)}` : stored;
+      const compatHash =
+        stored.startsWith("$2y$") || stored.startsWith("$2x$")
+          ? `$2a$${stored.slice(4)}`
+          : stored;
       return bcrypt.compareSync(password, compatHash);
     } catch {
       return false;
@@ -407,12 +415,17 @@ export function createApp(options: ServerOptions = {}) {
   const passcodeResets = new Map<string, PasscodeResetRecord>();
   const rateLimitBuckets = new Map<string, number[]>();
 
+  const rawEnvDataDir = (process.env.DATA_DIR ?? process.env.DATADIR ?? "").trim();
   const configuredDataDir =
     options.dataDir === null
       ? ""
       : options.dataDir !== undefined
-        ? options.dataDir
-        : process.env.DATA_DIR || "";
+        ? options.dataDir.trim()
+          ? path.resolve(options.dataDir.trim())
+          : ""
+        : rawEnvDataDir
+          ? path.resolve(rawEnvDataDir)
+          : "";
 
   let store: PersistentStore | null = null;
   let persistedConfig: PersistedServerConfig = {};
@@ -2507,8 +2520,15 @@ export function createApp(options: ServerOptions = {}) {
   return { app, users, docs, pairingCodes, store, legacyImportSummary };
 }
 
+export function resolveDefaultDataDir(): string {
+  const envDir = (process.env.DATA_DIR ?? process.env.DATADIR ?? "").trim();
+  if (envDir) return path.resolve(envDir);
+  if (fs.existsSync("/data")) return "/data";
+  return path.resolve(process.cwd(), "data");
+}
+
 async function startServer() {
-  const configuredDataDir = process.env.DATA_DIR?.trim() || "/data";
+  const configuredDataDir = resolveDefaultDataDir();
   const { app, users, docs, legacyImportSummary } = createApp({ dataDir: configuredDataDir });
   const importStats =
     legacyImportSummary &&
@@ -2551,6 +2571,8 @@ async function startServer() {
     app.use((_req, res) => {
       res.sendFile(path.join(distDir, "index.html"));
     });
+  } else {
+    console.error(`[startup] UI build directory missing at ${distDir}; run npm run build first.`);
   }
 
   app.listen(PORT, HOST, () => {

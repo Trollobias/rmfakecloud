@@ -6,8 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
-import { createApp } from "../server";
+import { createApp, resolveDefaultDataDir } from "../server";
 import { writeAtomicFile, writeAtomicJson } from "../server/storage";
+import { buildZipBuffer } from "../server/zip";
 import { coerceSettings } from "../ui/src/extension/storage";
 import {
   createSamplePdfBytes,
@@ -685,6 +686,313 @@ test("legacy folders without user.json import automatically right after initial 
       }
     );
   } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("upstream ddvk/rmfakecloud relative DATADIR, .userprofile YAML, v1 [UUID].zip + trash, and Sync 1.5 hash-tree migration", async () => {
+  const tmpRoot = makeTempDir("rmfc-upstream-");
+  const prevDataDir = process.env.DATA_DIR;
+  const prevLegacyDir = process.env.DATADIR;
+  try {
+    // Verify relative DATADIR resolves explicitly to an absolute path
+    delete process.env.DATA_DIR;
+    process.env.DATADIR = "./relative-upstream-data";
+    const resolvedRel = resolveDefaultDataDir();
+    assert.equal(path.isAbsolute(resolvedRel), true);
+    assert.equal(resolvedRel, path.resolve(process.cwd(), "relative-upstream-data"));
+
+    const dataDir = path.join(tmpRoot, "data");
+
+    // 1) User "claire" using hidden .userprofile YAML + Sync 1.5 hash-tree in users/claire/sync/
+    const claireDir = path.join(dataDir, "users", "claire");
+    const claireSyncDir = path.join(claireDir, "sync");
+    fs.mkdirSync(claireSyncDir, { recursive: true });
+
+    const claireHash = bcrypt.hashSync("ClaireUpstream!2026", 8);
+    fs.writeFileSync(
+      path.join(claireDir, ".userprofile"),
+      [
+        "username: claire",
+        `passwordhash: "${claireHash}"`,
+        "email: claire@upstream.test",
+        "admin: true",
+        "sync15: true",
+        "integrations:",
+        "  - provider: webdav",
+        "    name: Upstream WebDAV",
+        "    address: https://dav.upstream.test",
+      ].join("\n")
+    );
+
+    const writeBlob = (buf: Buffer | string): string => {
+      const payload = typeof buf === "string" ? Buffer.from(buf, "utf8") : buf;
+      const hash = crypto.createHash("sha256").update(payload).digest("hex");
+      fs.writeFileSync(path.join(claireSyncDir, hash), payload);
+      return hash;
+    };
+
+    const folderUuid = crypto.randomUUID();
+    const pdfDocUuid = crypto.randomUUID();
+    const notebookUuid = crypto.randomUUID();
+    const trashedUuid = crypto.randomUUID();
+    const syncPdfBytes = makeValidPdf("Sync 1.5 Paper");
+
+    // Folder CollectionType
+    const folderMetaHash = writeBlob(
+      JSON.stringify({
+        visibleName: "Research Papers",
+        type: "CollectionType",
+        parent: "",
+        lastModified: "1735689600000",
+      })
+    );
+    const folderIndexHash = writeBlob(
+      `3\n${folderMetaHash}:0:${folderUuid}.metadata:0:120\n`
+    );
+
+    // PDF document inside folder with tags
+    const pdfMetaHash = writeBlob(
+      JSON.stringify({
+        visibleName: "Distributed Systems",
+        type: "DocumentType",
+        parent: folderUuid,
+        lastModified: "1735689700000",
+        tags: ["Systems", "Sync15"],
+      })
+    );
+    const pdfContentHash = writeBlob(
+      JSON.stringify({ fileType: "pdf", tags: ["Sync15", "Paper"] })
+    );
+    const pdfBlobHash = writeBlob(syncPdfBytes);
+    const pdfIndexHash = writeBlob(
+      [
+        "3",
+        `${pdfMetaHash}:0:${pdfDocUuid}.metadata:0:120`,
+        `${pdfContentHash}:0:${pdfDocUuid}.content:0:60`,
+        `${pdfBlobHash}:0:${pdfDocUuid}.pdf:0:${syncPdfBytes.length}`,
+      ].join("\n")
+    );
+
+    // Handwritten notebook (.rm + .content)
+    const nbMetaHash = writeBlob(
+      JSON.stringify({
+        visibleName: "Sketchbook",
+        type: "DocumentType",
+        parent: "",
+        lastModified: "1735689800000",
+        tags: ["Notes"],
+      })
+    );
+    const nbContentHash = writeBlob(JSON.stringify({ fileType: "notebook" }));
+    const nbPageHash = writeBlob(Buffer.from("reMarkable .lines file\0v6"));
+    const nbIndexHash = writeBlob(
+      [
+        "3",
+        `${nbMetaHash}:0:${notebookUuid}.metadata:0:120`,
+        `${nbContentHash}:0:${notebookUuid}.content:0:40`,
+        `${nbPageHash}:0:${notebookUuid}/page1.rm:0:25`,
+      ].join("\n")
+    );
+
+    // Trashed document (deleted: true)
+    const trashPdfBytes = makeValidPdf("Old Draft");
+    const trashMetaHash = writeBlob(
+      JSON.stringify({
+        visibleName: "Old Draft",
+        type: "DocumentType",
+        parent: "",
+        deleted: true,
+        lastModified: "1735689900000",
+      })
+    );
+    const trashBlobHash = writeBlob(trashPdfBytes);
+    const trashIndexHash = writeBlob(
+      [
+        "3",
+        `${trashMetaHash}:0:${trashedUuid}.metadata:0:120`,
+        `${trashBlobHash}:0:${trashedUuid}.pdf:0:${trashPdfBytes.length}`,
+      ].join("\n")
+    );
+
+    const rootIndexHash = writeBlob(
+      [
+        "3",
+        `${folderIndexHash}:80000000:${folderUuid}:1:120`,
+        `${pdfIndexHash}:80000000:${pdfDocUuid}:3:500`,
+        `${nbIndexHash}:80000000:${notebookUuid}:3:200`,
+        `${trashIndexHash}:80000000:${trashedUuid}:2:300`,
+      ].join("\n")
+    );
+    fs.writeFileSync(path.join(claireSyncDir, "root"), rootIndexHash);
+
+    // 2) User "dan" using hidden .userprofile YAML + Legacy v1 [UUID].metadata + [UUID].zip + trash/
+    const danDir = path.join(dataDir, "users", "dan");
+    const danTrashDir = path.join(danDir, "trash");
+    fs.mkdirSync(danTrashDir, { recursive: true });
+
+    const danHash = bcrypt.hashSync("DanLegacyV1!2026", 8);
+    fs.writeFileSync(
+      path.join(danDir, ".userprofile"),
+      [
+        "username: dan",
+        `passwordhash: "${danHash}"`,
+        "email: dan@upstream.test",
+        "isAdmin: false",
+        "sync15: false",
+      ].join("\n")
+    );
+
+    const v1DocUuid = crypto.randomUUID();
+    const v1PdfBytes = makeValidPdf("Legacy V1 Zip Paper");
+    const v1ZipBuf = buildZipBuffer([
+      {
+        name: `${v1DocUuid}.content`,
+        data: Buffer.from(JSON.stringify({ fileType: "pdf", tags: ["V1Archive"] })),
+      },
+      { name: `${v1DocUuid}.pdf`, data: v1PdfBytes },
+    ]);
+    fs.writeFileSync(
+      path.join(danDir, `${v1DocUuid}.metadata`),
+      JSON.stringify({
+        visibleName: "Legacy Zip Book",
+        type: "DocumentType",
+        parent: "",
+        lastModified: "1735690000000",
+        tags: ["Imported"],
+      })
+    );
+    fs.writeFileSync(path.join(danDir, `${v1DocUuid}.zip`), v1ZipBuf);
+
+    const v1TrashedUuid = crypto.randomUUID();
+    const v1TrashedZip = buildZipBuffer([
+      { name: `${v1TrashedUuid}.pdf`, data: makeValidPdf("Trashed V1") },
+    ]);
+    fs.writeFileSync(
+      path.join(danTrashDir, `${v1TrashedUuid}.metadata`),
+      JSON.stringify({
+        visibleName: "Discarded V1",
+        type: "DocumentType",
+        parent: "",
+        lastModified: "1735690100000",
+      })
+    );
+    fs.writeFileSync(path.join(danTrashDir, `${v1TrashedUuid}.zip`), v1TrashedZip);
+
+    await withServer(
+      {
+        jwtSecret: TEST_SECRET,
+        seedEnvAdmin: null,
+        dataDir,
+      },
+      async (baseUrl, state) => {
+        assert.equal(state.legacyImportSummary?.failed, 0);
+        assert.ok((state.legacyImportSummary?.imported ?? 0) >= 8);
+
+        // Verified upstream directories are cleanly purged after migration
+        assert.equal(fs.existsSync(path.join(dataDir, "users")), false);
+
+        // Claire logs in with existing .userprofile password
+        const claireLogin = await fetch(`${baseUrl}/ui/api/login`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: "claire",
+            password: "ClaireUpstream!2026",
+          }),
+        });
+        assert.equal(claireLogin.status, 200);
+        const claireToken = await claireLogin.text();
+
+        const claireDocsRes = await fetch(`${baseUrl}/ui/api/documents`, {
+          headers: { Authorization: `Bearer ${claireToken}` },
+        });
+        const claireTree = (await claireDocsRes.json()) as {
+          Entries: Array<{
+            id: string;
+            name: string;
+            isFolder?: boolean;
+            type?: string;
+            tags?: string[];
+            children?: Array<{ id: string; name: string; tags?: string[] }>;
+          }>;
+          Trash?: Array<{ id: string; name: string }>;
+        };
+
+        const researchDir = claireTree.Entries.find(
+          (e) => e.isFolder && e.name === "Research Papers"
+        );
+        assert.ok(researchDir, "Sync 1.5 folder reconstructed");
+        const pdfEntry = researchDir!.children?.find(
+          (c) => c.name === "Distributed Systems"
+        );
+        assert.ok(pdfEntry, "Sync 1.5 PDF placed inside parent folder");
+        assert.deepEqual(pdfEntry!.tags, ["Systems", "Sync15", "Paper"]);
+
+        const dlSyncPdf = await fetch(
+          `${baseUrl}/ui/api/documents/${pdfDocUuid}`,
+          { headers: { Authorization: `Bearer ${claireToken}` } }
+        );
+        assert.equal(
+          Buffer.from(await dlSyncPdf.arrayBuffer()).compare(syncPdfBytes),
+          0
+        );
+
+        const nbEntry = claireTree.Entries.find((e) => e.name === "Sketchbook");
+        assert.ok(nbEntry && nbEntry.type === "notebook");
+        assert.ok(
+          claireTree.Trash?.some((t) => t.name === "Old Draft"),
+          "Sync 1.5 deleted document placed in Trash"
+        );
+
+        const claireInts = (await (
+          await fetch(`${baseUrl}/ui/api/integrations`, {
+            headers: { Authorization: `Bearer ${claireToken}` },
+          })
+        ).json()) as Array<{ Name: string }>;
+        assert.equal(claireInts.length, 1);
+        assert.equal(claireInts[0].Name, "Upstream WebDAV");
+
+        // Dan logs in with existing .userprofile password and accesses v1 zip + trash
+        const danLogin = await fetch(`${baseUrl}/ui/api/login`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: "dan@upstream.test",
+            password: "DanLegacyV1!2026",
+          }),
+        });
+        assert.equal(danLogin.status, 200);
+        const danToken = await danLogin.text();
+
+        const danTree = (await (
+          await fetch(`${baseUrl}/ui/api/documents`, {
+            headers: { Authorization: `Bearer ${danToken}` },
+          })
+        ).json()) as {
+          Entries: Array<{ id: string; name: string; tags?: string[] }>;
+          Trash?: Array<{ id: string; name: string }>;
+        };
+        const v1Entry = danTree.Entries.find((e) => e.name === "Legacy Zip Book");
+        assert.ok(v1Entry);
+        assert.deepEqual(v1Entry!.tags, ["Imported", "V1Archive"]);
+        assert.ok(danTree.Trash?.some((t) => t.name === "Discarded V1"));
+
+        const dlV1Pdf = await fetch(
+          `${baseUrl}/ui/api/documents/${v1DocUuid}`,
+          { headers: { Authorization: `Bearer ${danToken}` } }
+        );
+        assert.equal(
+          Buffer.from(await dlV1Pdf.arrayBuffer()).compare(v1PdfBytes),
+          0
+        );
+      }
+    );
+  } finally {
+    if (prevDataDir === undefined) delete process.env.DATA_DIR;
+    else process.env.DATA_DIR = prevDataDir;
+    if (prevLegacyDir === undefined) delete process.env.DATADIR;
+    else process.env.DATADIR = prevLegacyDir;
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
