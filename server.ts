@@ -7,7 +7,25 @@ import path from "path";
 import fs from "fs";
 import net from "net";
 import dns from "dns/promises";
+import bcrypt from "bcryptjs";
 import { fileURLToPath, pathToFileURL } from "url";
+import {
+  initPersistentStore,
+  normalizeTags,
+  toRemarkableMetadata,
+  type PersistentStore,
+} from "./server/storage";
+import { runLegacyImport } from "./server/legacyImporter";
+import type {
+  DocRecord,
+  IntegrationRecord,
+  LegacyImportSummary,
+  PairedDeviceRecord,
+  PairingCodeRecord,
+  PasscodeResetRecord,
+  PersistedServerConfig,
+  UserRecord,
+} from "./server/types";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -95,52 +113,6 @@ function createSamplePdf(title: string, bodyLines: string[]): Buffer {
   return Buffer.from(pdf, "utf8");
 }
 
-interface IntegrationRecord {
-  ID: string;
-  Provider: string;
-  Name: string;
-  Username?: string;
-  Password?: string;
-  Address?: string;
-  ActiveTransfers?: boolean;
-  Insecure?: boolean;
-  Accesstoken?: string;
-  Path?: string;
-  Endpoint?: string;
-}
-
-interface UserRecord {
-  id: string;
-  email: string;
-  name: string;
-  passwordHash: string;
-  isAdmin: boolean;
-  sync15: boolean;
-  createdAt: string;
-  integrations: IntegrationRecord[];
-}
-
-interface DocRecord {
-  id: string;
-  userId: string;
-  name: string;
-  parentId: string; // "" for root, "trash" for trash, or folder id
-  isFolder: boolean;
-  type: "pdf" | "epub" | "notebook" | "";
-  lastModified: string;
-  size: number;
-  content?: Buffer;
-}
-
-interface PasscodeResetRecord {
-  RequestID: string;
-  UserID: string;
-  DeviceID: string;
-  DeviceName: string;
-  Created: string;
-  Approved: boolean;
-}
-
 interface WebClaims {
   UserID: string;
   BrowserID: string;
@@ -164,6 +136,15 @@ function hashPassword(password: string): string {
 }
 
 function verifyPassword(password: string, stored: string): boolean {
+  if (!stored || typeof stored !== "string") return false;
+  if (stored.startsWith("$2a$") || stored.startsWith("$2b$") || stored.startsWith("$2y$")) {
+    try {
+      const compatHash = stored.startsWith("$2y$") ? `$2a$${stored.slice(4)}` : stored;
+      return bcrypt.compareSync(password, compatHash);
+    } catch {
+      return false;
+    }
+  }
   const [salt, keyHex] = stored.split(":");
   if (!salt || !keyHex) return false;
   const keyBuf = Buffer.from(keyHex, "hex");
@@ -386,21 +367,14 @@ export interface ServerOptions {
   allowedExtensionIds?: string[];
   rateLimitMax?: number;
   authHeaderName?: string;
+  dataDir?: string | null;
+  legacyDataDir?: string;
+  legacyConfigPath?: string;
+  legacyImportEnabled?: boolean;
 }
 
 export function createApp(options: ServerOptions = {}) {
   const JWT_SECRET = options.jwtSecret || resolveJwtSecret();
-  const AUTH_HEADER_NAME = (
-    options.authHeaderName ||
-    process.env.RMFC_AUTH_HEADER_NAME ||
-    "X-Session-Token"
-  )
-    .trim()
-    .toLowerCase();
-  const OPEN_REGISTRATION =
-    options.openRegistration ??
-    (process.env.ALLOW_REGISTRATION === "true" ||
-      process.env.OPEN_REGISTRATION === "true");
   const ENABLE_CSP_ENFORCE =
     options.enableCspEnforce ?? process.env.ENABLE_CSP_ENFORCE === "true";
   const ENABLE_X_FRAME_OPTIONS =
@@ -426,12 +400,95 @@ export function createApp(options: ServerOptions = {}) {
     extraAllowedOrigins.add(`chrome-extension://${extId.toLowerCase()}`);
   }
 
-  // Isolated per-instance in-memory state
+  // Per-instance state (backed by PersistentStore when dataDir is configured)
   const users = new Map<string, UserRecord>();
   const docs = new Map<string, DocRecord>();
-  const pairingCodes = new Map<string, { userId: string; createdAt: number }>();
+  const pairingCodes = new Map<string, PairingCodeRecord>();
   const passcodeResets = new Map<string, PasscodeResetRecord>();
   const rateLimitBuckets = new Map<string, number[]>();
+
+  const configuredDataDir =
+    options.dataDir === null
+      ? ""
+      : options.dataDir !== undefined
+        ? options.dataDir
+        : process.env.DATA_DIR || "";
+
+  let store: PersistentStore | null = null;
+  let persistedConfig: PersistedServerConfig = {};
+  let legacyImportSummary: LegacyImportSummary | null = null;
+
+  if (configuredDataDir.trim()) {
+    store = initPersistentStore(configuredDataDir.trim());
+    persistedConfig = store.loadAll({
+      users,
+      docs,
+      pairingCodes,
+      passcodeResets,
+    });
+    const importEnabled =
+      options.legacyImportEnabled ??
+      process.env.LEGACY_IMPORT_ENABLED !== "false";
+    legacyImportSummary = runLegacyImport({
+      store,
+      users,
+      docs,
+      config: persistedConfig,
+      legacyDataDir: options.legacyDataDir ?? process.env.LEGACY_DATA_DIR,
+      legacyConfigPath:
+        options.legacyConfigPath ?? process.env.LEGACY_CONFIG_PATH,
+      enabled: importEnabled,
+      sanitizeUid,
+      hashPassword,
+    });
+  }
+
+  const AUTH_HEADER_NAME = (
+    options.authHeaderName ||
+    process.env.RMFC_AUTH_HEADER_NAME ||
+    persistedConfig.authHeaderName ||
+    "X-Session-Token"
+  )
+    .trim()
+    .toLowerCase();
+
+  const envRegistrationFlag =
+    process.env.ALLOW_REGISTRATION ?? process.env.OPEN_REGISTRATION;
+  const OPEN_REGISTRATION =
+    options.openRegistration ??
+    (envRegistrationFlag !== undefined
+      ? envRegistrationFlag === "true"
+      : Boolean(persistedConfig.allowRegistration));
+
+  function persistUsers() {
+    store?.saveUsers(users);
+  }
+
+  function persistDocsMeta() {
+    store?.saveDocsMeta(docs);
+  }
+
+  function persistDoc(doc: DocRecord, includeBinary = false) {
+    if (!store) return;
+    if (includeBinary) {
+      store.saveDocBinaryAndMeta(doc);
+    } else {
+      store.saveDocMetadataOnly(doc);
+    }
+    store.saveDocsMeta(docs);
+  }
+
+  function removeDocFiles(docId: string) {
+    store?.deleteDocFiles(docId);
+  }
+
+  function persistPairingCodes() {
+    store?.savePairingCodes(pairingCodes);
+  }
+
+  function persistPasscodeResets() {
+    store?.savePasscodeResets(passcodeResets);
+  }
 
   function seedUserDocuments(userId: string) {
     const existing = Array.from(docs.values()).some((d) => d.userId === userId);
@@ -440,7 +497,7 @@ export function createApp(options: ServerOptions = {}) {
     const folderId = crypto.randomUUID();
     const now = new Date().toISOString();
 
-    docs.set(folderId, {
+    const folderRec: DocRecord = {
       id: folderId,
       userId,
       name: "Quick Start",
@@ -449,7 +506,10 @@ export function createApp(options: ServerOptions = {}) {
       type: "",
       lastModified: now,
       size: 0,
-    });
+      tags: [],
+    };
+    docs.set(folderId, folderRec);
+    persistDoc(folderRec, false);
 
     const welcomePdf = createSamplePdf("Welcome to rmfakecloud", [
       "Your self-hosted reMarkable Cloud instance is running.",
@@ -463,7 +523,7 @@ export function createApp(options: ServerOptions = {}) {
     ]);
 
     const welcomeId = crypto.randomUUID();
-    docs.set(welcomeId, {
+    const welcomeRec: DocRecord = {
       id: welcomeId,
       userId,
       name: "Welcome Guide",
@@ -472,8 +532,11 @@ export function createApp(options: ServerOptions = {}) {
       type: "pdf",
       lastModified: now,
       size: welcomePdf.length,
+      tags: ["Getting Started"],
       content: welcomePdf,
-    });
+    };
+    docs.set(welcomeId, welcomeRec);
+    persistDoc(welcomeRec, true);
 
     const notesPdf = createSamplePdf("Scratchpad Notes", [
       "Sample PDF document stored in your rmfakecloud root folder.",
@@ -481,7 +544,7 @@ export function createApp(options: ServerOptions = {}) {
     ]);
 
     const notesId = crypto.randomUUID();
-    docs.set(notesId, {
+    const notesRec: DocRecord = {
       id: notesId,
       userId,
       name: "Scratchpad Notes",
@@ -490,8 +553,11 @@ export function createApp(options: ServerOptions = {}) {
       type: "pdf",
       lastModified: now,
       size: notesPdf.length,
+      tags: ["Notes"],
       content: notesPdf,
-    });
+    };
+    docs.set(notesId, notesRec);
+    persistDoc(notesRec, true);
   }
 
   const envUser =
@@ -506,7 +572,7 @@ export function createApp(options: ServerOptions = {}) {
 
   if (envUser && envPass) {
     const uid = sanitizeUid(envUser.trim());
-    if (uid) {
+    if (uid && !users.has(uid)) {
       users.set(uid, {
         id: uid,
         email: uid,
@@ -516,13 +582,16 @@ export function createApp(options: ServerOptions = {}) {
         sync15: true,
         createdAt: new Date().toISOString(),
         integrations: [],
+        devices: [],
       });
+      persistUsers();
       seedUserDocuments(uid);
     }
   }
 
-  function buildDocumentTree(userId: string) {
+  function buildDocumentTree(userId: string, rawTagFilter?: string) {
     const userDocs = Array.from(docs.values()).filter((d) => d.userId === userId);
+    const normalizedFilter = (rawTagFilter || "").trim().toLowerCase();
 
     userDocs.sort((a, b) => {
       if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
@@ -538,6 +607,7 @@ export function createApp(options: ServerOptions = {}) {
           children: [],
           lastModified: d.lastModified,
           isFolder: true,
+          tags: normalizeTags(d.tags),
         });
       }
     }
@@ -546,6 +616,15 @@ export function createApp(options: ServerOptions = {}) {
     const Trash: any[] = [];
 
     for (const d of userDocs) {
+      const tags = normalizeTags(d.tags);
+      if (
+        normalizedFilter &&
+        !d.isFolder &&
+        !tags.some((t) => t.toLowerCase() === normalizedFilter)
+      ) {
+        continue;
+      }
+
       const entry = d.isFolder
         ? folderMap.get(d.id)
         : {
@@ -554,6 +633,7 @@ export function createApp(options: ServerOptions = {}) {
             type: d.type || "pdf",
             lastModified: d.lastModified,
             size: d.size,
+            tags,
           };
 
       if (d.parentId === "trash") {
@@ -565,6 +645,28 @@ export function createApp(options: ServerOptions = {}) {
       } else {
         Entries.push(entry);
       }
+    }
+
+    if (normalizedFilter) {
+      const pruneEmptyFolders = (items: any[]): any[] =>
+        items
+          .map((item) => {
+            if (!item.isFolder) return item;
+            const filteredChildren = pruneEmptyFolders(item.children || []);
+            const folderMatches = (item.tags || []).some(
+              (t: string) => t.toLowerCase() === normalizedFilter
+            );
+            if (filteredChildren.length === 0 && !folderMatches) {
+              return null;
+            }
+            return { ...item, children: filteredChildren };
+          })
+          .filter(Boolean);
+
+      return {
+        Entries: pruneEmptyFolders(Entries),
+        Trash: pruneEmptyFolders(Trash),
+      };
     }
 
     return { Entries, Trash };
@@ -643,7 +745,7 @@ export function createApp(options: ServerOptions = {}) {
         currentParentId = match.id;
       } else if (createMissing) {
         const folderId = crypto.randomUUID();
-        docs.set(folderId, {
+        const folderRec: DocRecord = {
           id: folderId,
           userId,
           name: seg,
@@ -652,7 +754,10 @@ export function createApp(options: ServerOptions = {}) {
           type: "",
           lastModified: new Date().toISOString(),
           size: 0,
-        });
+          tags: [],
+        };
+        docs.set(folderId, folderRec);
+        persistDoc(folderRec, false);
         currentParentId = folderId;
       } else {
         return { parentId: "", notFound: trimmed };
@@ -969,6 +1074,7 @@ export function createApp(options: ServerOptions = {}) {
               "Content-Type",
               "X-Requested-With",
               "X-RMFC-Folder",
+              "X-RMFC-Tags",
               "X-Session-Token",
               "X-RMFC-Connection-Test",
               AUTH_HEADER_NAME,
@@ -977,7 +1083,7 @@ export function createApp(options: ServerOptions = {}) {
         );
         res.setHeader(
           "Access-Control-Allow-Methods",
-          "GET, HEAD, POST, PUT, DELETE, OPTIONS"
+          "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
         );
       } else if (req.method === "OPTIONS") {
         res.sendStatus(403);
@@ -1054,18 +1160,38 @@ export function createApp(options: ServerOptions = {}) {
     const entry = pairingCodes.get(code);
     if (!entry || Date.now() - entry.createdAt > PAIRING_CODE_TTL_MS) {
       pairingCodes.delete(code);
+      persistPairingCodes();
       res.sendStatus(400);
       return;
     }
     if (!users.has(entry.userId)) {
       pairingCodes.delete(code);
+      persistPairingCodes();
       res.sendStatus(400);
       return;
     }
     pairingCodes.delete(code);
+    persistPairingCodes();
 
     const rawDesc = String(req.body?.deviceDesc || "remarkable").replace(/[^\w .-]+/g, "").slice(0, 64) || "remarkable";
     const rawDevId = String(req.body?.deviceID || crypto.randomUUID()).replace(/[^a-zA-Z0-9-]+/g, "").slice(0, 64) || crypto.randomUUID();
+
+    const user = users.get(entry.userId)!;
+    const devices: PairedDeviceRecord[] = Array.isArray(user.devices) ? user.devices : [];
+    const nowIso = new Date().toISOString();
+    const existingIdx = devices.findIndex((d) => d.deviceId === rawDevId);
+    const nextRecord: PairedDeviceRecord = {
+      deviceId: rawDevId,
+      deviceDesc: rawDesc,
+      pairedAt: nowIso,
+    };
+    if (existingIdx >= 0) {
+      devices[existingIdx] = nextRecord;
+    } else {
+      devices.push(nextRecord);
+    }
+    user.devices = devices;
+    persistUsers();
 
     const token = jwt.sign(
       {
@@ -1130,8 +1256,10 @@ export function createApp(options: ServerOptions = {}) {
       sync15: true,
       createdAt: new Date().toISOString(),
       integrations: [],
+      devices: [],
     };
     users.set(adminUser.id, adminUser);
+    persistUsers();
     seedUserDocuments(adminUser.id);
 
     const { token } = issueSessionCookieAndToken(req, res, adminUser);
@@ -1199,8 +1327,10 @@ export function createApp(options: ServerOptions = {}) {
       sync15: true,
       createdAt: new Date().toISOString(),
       integrations: [],
+      devices: [],
     };
     users.set(user.id, user);
+    persistUsers();
     seedUserDocuments(user.id);
 
     const { token } = issueSessionCookieAndToken(req, res, user);
@@ -1276,7 +1406,31 @@ export function createApp(options: ServerOptions = {}) {
     }
     const code = crypto.randomBytes(4).toString("hex").toLowerCase();
     pairingCodes.set(code, { userId: uid, createdAt: now });
+    persistPairingCodes();
     res.json(code);
+  });
+
+  // Paired devices list & unpair
+  uiApi.get("/devices", (req: AuthedRequest, res) => {
+    const user = req.currentUser!;
+    const list = Array.isArray(user.devices) ? [...user.devices] : [];
+    list.sort((a, b) => Date.parse(b.pairedAt) - Date.parse(a.pairedAt));
+    res.json(list);
+  });
+
+  uiApi.delete("/devices/:deviceId", (req: AuthedRequest, res) => {
+    const user = req.currentUser!;
+    const targetId = String(req.params.deviceId || "").trim();
+    const list = Array.isArray(user.devices) ? user.devices : [];
+    const idx = list.findIndex((d) => d.deviceId === targetId);
+    if (idx === -1) {
+      res.status(404).json({ error: "Device not found" });
+      return;
+    }
+    list.splice(idx, 1);
+    user.devices = list;
+    persistUsers();
+    res.json({ ok: true });
   });
 
   // Passcode resets
@@ -1296,6 +1450,7 @@ export function createApp(options: ServerOptions = {}) {
       return;
     }
     rec.Approved = true;
+    persistPasscodeResets();
     res.sendStatus(200);
   });
 
@@ -1307,6 +1462,7 @@ export function createApp(options: ServerOptions = {}) {
       return;
     }
     passcodeResets.delete(req.params.uuid);
+    persistPasscodeResets();
     res.sendStatus(200);
   });
 
@@ -1337,13 +1493,36 @@ export function createApp(options: ServerOptions = {}) {
       return;
     }
     user.passwordHash = hashPassword(newPassword);
+    persistUsers();
     res.json(toViewUser(user));
   });
 
-  // Documents
+  // Documents & Tags
   uiApi.get("/documents", (req: AuthedRequest, res) => {
     const uid = req.currentUser!.id;
-    res.json(buildDocumentTree(uid));
+    const tagFilter = typeof req.query.tag === "string" ? req.query.tag.trim() : "";
+    res.json(buildDocumentTree(uid, tagFilter));
+  });
+
+  uiApi.get("/tags", (req: AuthedRequest, res) => {
+    const uid = req.currentUser!.id;
+    const counts = new Map<string, { tag: string; count: number }>();
+    for (const d of docs.values()) {
+      if (d.userId !== uid || d.parentId === "trash") continue;
+      for (const rawTag of normalizeTags(d.tags)) {
+        const key = rawTag.toLowerCase();
+        const existing = counts.get(key);
+        if (existing) {
+          existing.count += 1;
+        } else {
+          counts.set(key, { tag: rawTag, count: 1 });
+        }
+      }
+    }
+    const sorted = Array.from(counts.values()).sort((a, b) =>
+      a.tag.localeCompare(b.tag)
+    );
+    res.json(sorted);
   });
 
   uiApi.get("/documents/:docid", (req: AuthedRequest, res) => {
@@ -1402,6 +1581,61 @@ export function createApp(options: ServerOptions = {}) {
       type: doc.type,
       lastModified: doc.lastModified,
       size: doc.size,
+      tags: normalizeTags(doc.tags),
+    });
+  });
+
+  uiApi.put("/documents/:docid/metadata", (req: AuthedRequest, res) => {
+    const uid = req.currentUser!.id;
+    const doc = docs.get(req.params.docid);
+    if (!doc || doc.userId !== uid) {
+      res.sendStatus(404);
+      return;
+    }
+    const nextName = req.body?.visibleName ?? req.body?.name;
+    if (typeof nextName === "string" && nextName.trim().length > 0) {
+      const check = validateSafeEntryName(nextName, "Document name");
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      doc.name = check.value;
+    }
+    if (req.body?.tags !== undefined) {
+      doc.tags = normalizeTags(req.body.tags);
+    }
+    doc.lastModified = new Date().toISOString();
+    persistDoc(doc, false);
+    res.json({
+      id: doc.id,
+      name: doc.name,
+      parent: doc.parentId,
+      isFolder: doc.isFolder,
+      type: doc.type,
+      lastModified: doc.lastModified,
+      size: doc.size,
+      tags: doc.tags,
+    });
+  });
+
+  uiApi.patch("/documents/:docid/tags", (req: AuthedRequest, res) => {
+    const uid = req.currentUser!.id;
+    const doc = docs.get(req.params.docid);
+    if (!doc || doc.userId !== uid) {
+      res.status(404).json({ error: "Document not found" });
+      return;
+    }
+    if (req.body?.tags === undefined) {
+      res.status(400).json({ error: "tags field is required" });
+      return;
+    }
+    doc.tags = normalizeTags(req.body.tags);
+    doc.lastModified = new Date().toISOString();
+    persistDoc(doc, false);
+    res.json({
+      id: doc.id,
+      tags: doc.tags,
+      lastModified: doc.lastModified,
     });
   });
 
@@ -1493,17 +1727,27 @@ export function createApp(options: ServerOptions = {}) {
               ? "notebook"
               : "pdf";
 
+        const uploadTags = normalizeTags([
+          ...normalizeTags(req.get("x-rmfc-tags")),
+          ...normalizeTags(req.body?.tags),
+        ]);
+
         if (existing && overwrite) {
           existing.type = docType;
           existing.lastModified = new Date().toISOString();
           existing.size = file.size;
           existing.content = file.buffer;
+          if (uploadTags.length > 0) {
+            existing.tags = uploadTags;
+          }
+          persistDoc(existing, true);
           created.push({
             id: existing.id,
             name: existing.name,
             type: existing.type,
             lastModified: existing.lastModified,
             size: existing.size,
+            tags: normalizeTags(existing.tags),
           });
           continue;
         }
@@ -1517,15 +1761,18 @@ export function createApp(options: ServerOptions = {}) {
           type: docType,
           lastModified: new Date().toISOString(),
           size: file.size,
+          tags: uploadTags,
           content: file.buffer,
         };
         docs.set(rec.id, rec);
+        persistDoc(rec, true);
         created.push({
           id: rec.id,
           name: rec.name,
           type: rec.type,
           lastModified: rec.lastModified,
           size: rec.size,
+          tags: rec.tags,
         });
       }
 
@@ -1565,6 +1812,7 @@ export function createApp(options: ServerOptions = {}) {
       doc.parentId = normalizedParent;
     }
     doc.lastModified = new Date().toISOString();
+    persistDoc(doc, false);
     res.sendStatus(200);
   });
 
@@ -1590,7 +1838,9 @@ export function createApp(options: ServerOptions = {}) {
     }
     for (const id of toDelete) {
       docs.delete(id);
+      removeDocFiles(id);
     }
+    persistDocsMeta();
     res.sendStatus(200);
   });
 
@@ -1631,8 +1881,10 @@ export function createApp(options: ServerOptions = {}) {
       type: "",
       lastModified: now,
       size: 0,
+      tags: [],
     };
     docs.set(id, folder);
+    persistDoc(folder, false);
     res.json({
       ID: id,
       id,
@@ -1640,6 +1892,7 @@ export function createApp(options: ServerOptions = {}) {
       isFolder: true,
       children: [],
       lastModified: now,
+      tags: [],
     });
   });
 
@@ -1701,6 +1954,7 @@ export function createApp(options: ServerOptions = {}) {
       return;
     }
     user.integrations.push(integration);
+    persistUsers();
     res.json(toPublicIntegration(integration));
   });
 
@@ -1736,6 +1990,7 @@ export function createApp(options: ServerOptions = {}) {
       return;
     }
     user.integrations[idx] = updated;
+    persistUsers();
     res.json(toPublicIntegration(updated));
   });
 
@@ -1747,6 +2002,7 @@ export function createApp(options: ServerOptions = {}) {
       return;
     }
     user.integrations.splice(idx, 1);
+    persistUsers();
     res.sendStatus(202);
   });
 
@@ -1838,8 +2094,10 @@ export function createApp(options: ServerOptions = {}) {
       sync15: true,
       createdAt: new Date().toISOString(),
       integrations: [],
+      devices: [],
     };
     users.set(user.id, user);
+    persistUsers();
     seedUserDocuments(user.id);
     res.sendStatus(201);
   });
@@ -1868,6 +2126,7 @@ export function createApp(options: ServerOptions = {}) {
       }
       user.passwordHash = hashPassword(newPassword);
     }
+    persistUsers();
     res.sendStatus(202);
   });
 
@@ -1882,15 +2141,32 @@ export function createApp(options: ServerOptions = {}) {
       return;
     }
     users.delete(targetId);
+    persistUsers();
+    let docsChanged = false;
     for (const [docId, doc] of docs.entries()) {
-      if (doc.userId === targetId) docs.delete(docId);
+      if (doc.userId === targetId) {
+        docs.delete(docId);
+        removeDocFiles(docId);
+        docsChanged = true;
+      }
     }
+    if (docsChanged) persistDocsMeta();
+    let codesChanged = false;
     for (const [code, rec] of pairingCodes.entries()) {
-      if (rec.userId === targetId) pairingCodes.delete(code);
+      if (rec.userId === targetId) {
+        pairingCodes.delete(code);
+        codesChanged = true;
+      }
     }
+    if (codesChanged) persistPairingCodes();
+    let resetsChanged = false;
     for (const [reqId, rec] of passcodeResets.entries()) {
-      if (rec.UserID === targetId) passcodeResets.delete(reqId);
+      if (rec.UserID === targetId) {
+        passcodeResets.delete(reqId);
+        resetsChanged = true;
+      }
     }
+    if (resetsChanged) persistPasscodeResets();
     res.sendStatus(202);
   });
 
@@ -1987,11 +2263,20 @@ export function createApp(options: ServerOptions = {}) {
         ? "/" + rawFolder.trim().replace(/^\/+|\/+$/g, "")
         : "/";
 
+      const uploadTags = normalizeTags([
+        ...normalizeTags(req.get("x-rmfc-tags")),
+        ...normalizeTags(req.body?.tags),
+      ]);
+
       if (existing && overwrite) {
         existing.type = docType;
         existing.lastModified = new Date().toISOString();
         existing.size = file.size;
         existing.content = file.buffer;
+        if (uploadTags.length > 0) {
+          existing.tags = uploadTags;
+        }
+        persistDoc(existing, true);
         res.status(200).json({
           id: existing.id,
           name: existing.name,
@@ -2000,6 +2285,7 @@ export function createApp(options: ServerOptions = {}) {
           type: existing.type,
           lastModified: existing.lastModified,
           size: existing.size,
+          tags: normalizeTags(existing.tags),
         });
         return;
       }
@@ -2029,9 +2315,11 @@ export function createApp(options: ServerOptions = {}) {
         type: docType,
         lastModified: new Date().toISOString(),
         size: file.size,
+        tags: uploadTags,
         content: file.buffer,
       };
       docs.set(rec.id, rec);
+      persistDoc(rec, true);
 
       res.status(201).json({
         id: rec.id,
@@ -2041,9 +2329,139 @@ export function createApp(options: ServerOptions = {}) {
         type: rec.type,
         lastModified: rec.lastModified,
         size: rec.size,
+        tags: rec.tags,
       });
     }
   );
+
+  // Authenticated tablet sync metadata routes (preserves tags across .metadata sync)
+  app.get("/document-storage/json/2/docs", authMiddleware, (req: AuthedRequest, res) => {
+    const uid = req.currentUser!.id;
+    const requestedDocId = typeof req.query.doc === "string" ? req.query.doc.trim() : "";
+    const host = getRequestHost(req);
+    const proto = req.secure || req.headers["x-forwarded-proto"] === "https" ? "https" : "http";
+
+    const list = Array.from(docs.values())
+      .filter((d) => d.userId === uid && (!requestedDocId || d.id === requestedDocId))
+      .map((d) => ({
+        ID: d.id,
+        Version: 1,
+        Message: "",
+        Success: true,
+        BlobURLGet:
+          !d.isFolder && host
+            ? `${proto}://${host}/ui/api/documents/${encodeURIComponent(d.id)}`
+            : "",
+        BlobURLGetExpires: new Date(Date.now() + 3600 * 1000).toISOString(),
+        ModifiedClient: d.lastModified,
+        Type: d.isFolder ? "CollectionType" : "DocumentType",
+        VissibleName: d.name,
+        CurrentPage: 0,
+        Bookmarked: false,
+        Parent: d.parentId,
+        Tags: normalizeTags(d.tags),
+        tags: normalizeTags(d.tags),
+      }));
+
+    res.json(list);
+  });
+
+  app.put(
+    "/document-storage/json/2/upload/update-status",
+    authMiddleware,
+    (req: AuthedRequest, res) => {
+      const uid = req.currentUser!.id;
+      const items = Array.isArray(req.body) ? req.body : [];
+      const results: Array<{ ID: string; Version: number; Success: boolean; Message?: string }> = [];
+
+      for (const item of items) {
+        if (!item || typeof item !== "object" || !item.ID) continue;
+        const id = String(item.ID);
+        const existing = docs.get(id);
+        if (!existing || existing.userId !== uid) {
+          results.push({ ID: id, Version: 1, Success: false, Message: "Not found" });
+          continue;
+        }
+        const nextName = item.VissibleName ?? item.visibleName ?? item.name;
+        if (typeof nextName === "string" && nextName.trim()) {
+          const check = validateSafeEntryName(nextName, "Document name");
+          if (check.ok) existing.name = check.value;
+        }
+        if (item.Parent !== undefined || item.parent !== undefined || item.deleted === true) {
+          const rawParent =
+            item.deleted === true
+              ? "trash"
+              : String(item.Parent ?? item.parent ?? "").trim();
+          if (rawParent === "" || rawParent === "root") {
+            existing.parentId = "";
+          } else if (rawParent === "trash") {
+            existing.parentId = "trash";
+          } else {
+            const folder = docs.get(rawParent);
+            if (folder && folder.userId === uid && folder.isFolder) {
+              existing.parentId = rawParent;
+            }
+          }
+        }
+        if (item.tags !== undefined || item.Tags !== undefined) {
+          existing.tags = normalizeTags(item.tags ?? item.Tags);
+        }
+        existing.lastModified = new Date().toISOString();
+        persistDoc(existing, false);
+        results.push({ ID: existing.id, Version: 1, Success: true });
+      }
+
+      res.json(results);
+    }
+  );
+
+  app.get("/sync/v2/files/:docid/metadata", authMiddleware, (req: AuthedRequest, res) => {
+    const uid = req.currentUser!.id;
+    const doc = docs.get(req.params.docid);
+    if (!doc || doc.userId !== uid) {
+      res.sendStatus(404);
+      return;
+    }
+    res.json(toRemarkableMetadata(doc));
+  });
+
+  app.put("/sync/v2/files/:docid/metadata", authMiddleware, (req: AuthedRequest, res) => {
+    const uid = req.currentUser!.id;
+    const doc = docs.get(req.params.docid);
+    if (!doc || doc.userId !== uid) {
+      res.sendStatus(404);
+      return;
+    }
+    const body = req.body || {};
+    if (typeof body.visibleName === "string" && body.visibleName.trim()) {
+      const check = validateSafeEntryName(body.visibleName, "Document name");
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      doc.name = check.value;
+    }
+    if (body.parent !== undefined || body.deleted === true) {
+      const nextParent =
+        body.deleted === true ? "trash" : String(body.parent || "").trim();
+      if (nextParent === "" || nextParent === "root") {
+        doc.parentId = "";
+      } else if (nextParent === "trash") {
+        doc.parentId = "trash";
+      } else {
+        const folder = docs.get(nextParent);
+        if (folder && folder.userId === uid && folder.isFolder) {
+          doc.parentId = nextParent;
+        }
+      }
+    }
+    if (body.tags !== undefined) {
+      doc.tags = normalizeTags(body.tags);
+    }
+    doc.lastModified = new Date().toISOString();
+    persistDoc(doc, false);
+    res.json(toRemarkableMetadata(doc));
+  });
 
   // Stub remaining non-migrated device API routes (require auth for document-storage/sync)
   app.all("/api/*splat", (_req, res) => {
@@ -2075,11 +2493,17 @@ export function createApp(options: ServerOptions = {}) {
     res.status(500).json({ error: "Internal server error" });
   });
 
-  return { app, users, docs, pairingCodes };
+  return { app, users, docs, pairingCodes, store, legacyImportSummary };
 }
 
 async function startServer() {
-  const { app } = createApp();
+  const configuredDataDir = process.env.DATA_DIR?.trim() || "/data";
+  const { app, legacyImportSummary } = createApp({ dataDir: configuredDataDir });
+  if (legacyImportSummary) {
+    console.log(
+      `[startup] storage=${configuredDataDir} imported=${legacyImportSummary.imported} verifiedAndDeleted=${legacyImportSummary.verifiedAndDeleted} failed=${legacyImportSummary.failed}`
+    );
+  }
 
   const distDir = path.join(__dirname, "ui", "dist");
   const isProd = process.env.NODE_ENV === "production";

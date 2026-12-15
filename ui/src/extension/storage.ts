@@ -99,6 +99,7 @@ export function getDefaultSettings(): ExtensionSettings {
     authHeaderName: "X-Session-Token",
     rememberLastFolder: true,
     lastUsedFolder: "",
+    defaultTags: "",
     themePreference: "system",
   };
 }
@@ -152,6 +153,34 @@ export function sanitizeHeaderName(raw: string): string {
   return cleaned || "X-Session-Token";
 }
 
+export function normalizeTagList(raw: unknown): string[] {
+  const items = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+      ? raw.split(",")
+      : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    const cleaned = stripControlChars(String(item || ""))
+      .replace(/[,;]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 32);
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+export function formatTagsInput(raw: unknown): string {
+  return normalizeTagList(raw).join(", ");
+}
+
 export function coerceSettings(raw: unknown): ExtensionSettings {
   const defaults = getDefaultSettings();
   if (!raw || typeof raw !== "object") {
@@ -195,6 +224,10 @@ export function coerceSettings(raw: unknown): ExtensionSettings {
       typeof obj.lastUsedFolder === "string"
         ? normalizeFolderPath(obj.lastUsedFolder)
         : defaults.lastUsedFolder,
+    defaultTags:
+      typeof obj.defaultTags === "string"
+        ? formatTagsInput(obj.defaultTags)
+        : defaults.defaultTags,
     themePreference,
   };
 }
@@ -322,6 +355,7 @@ export async function loadPushStatus(): Promise<PushJobStatus> {
     httpStatus: s.httpStatus,
     debuggerDetached: s.debuggerDetached,
     documentId: s.documentId,
+    tags: Array.isArray(s.tags) ? normalizeTagList(s.tags) : undefined,
     message: s.message,
     actionHint: s.actionHint,
   };

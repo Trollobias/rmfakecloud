@@ -8,6 +8,7 @@ import {
   loadPushStatus,
   loadSettings,
   normalizeFolderPath,
+  normalizeTagList,
   patchSettings,
   sanitizePdfFilename,
   savePushStatus,
@@ -186,6 +187,7 @@ export interface RunPushPipelineOptions {
   tabId?: number;
   filename: string;
   folder?: string;
+  tags?: string | string[];
   settings?: ExtensionSettings;
   pdfBytes?: Uint8Array;
   debuggerAdapter?: DebuggerAdapter;
@@ -217,6 +219,9 @@ export async function runPushPipeline(
       : settings.rememberLastFolder && settings.lastUsedFolder
         ? settings.lastUsedFolder
         : settings.defaultFolder
+  );
+  const targetTags = normalizeTagList(
+    options.tags !== undefined ? options.tags : settings.defaultTags
   );
 
   const emitStatus = async (status: PushJobStatus) => {
@@ -266,6 +271,7 @@ export async function runPushPipeline(
       updatedAt: new Date().toISOString(),
       filename: safeFilename,
       folder: targetFolder || "/",
+      tags: targetTags,
       sizeBytes: pdfBytes.byteLength,
       debuggerDetached,
       message: `Uploading ${safeFilename}…`,
@@ -275,6 +281,7 @@ export async function runPushPipeline(
       pdfBytes,
       filename: safeFilename,
       folder: targetFolder,
+      tags: targetTags,
       settings,
       fetchImpl: options.fetchImpl,
       forkAdaptation: options.forkAdaptation,
@@ -292,6 +299,7 @@ export async function runPushPipeline(
       updatedAt: new Date().toISOString(),
       filename: result.filename,
       folder: result.folder,
+      tags: result.tags,
       sizeBytes: result.sizeBytes,
       durationMs: result.durationMs,
       httpStatus: result.httpStatus,
@@ -387,6 +395,7 @@ export function registerServiceWorkerListeners(): void {
         tabId?: number;
         filename?: string;
         folder?: string;
+        tags?: string | string[];
       };
       (async () => {
         const activeTab =
@@ -398,6 +407,7 @@ export function registerServiceWorkerListeners(): void {
           tabId: activeTab?.id,
           filename: payload.filename || activeTab?.title || "web-article.pdf",
           folder: payload.folder,
+          tags: payload.tags,
         });
         sendResponse({ ok: status.phase === "uploaded", status });
       })().catch((err) => {

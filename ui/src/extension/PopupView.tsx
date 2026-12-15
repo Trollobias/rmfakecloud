@@ -11,11 +11,13 @@ import {
 import { runPushPipeline } from "./background";
 import { createSamplePdfBytes } from "./pipeline";
 import {
+  formatTagsInput,
   getIdlePushStatus,
   isChromeExtensionStorage,
   loadPushStatus,
   loadSettings,
   normalizeFolderPath,
+  normalizeTagList,
   sanitizePdfFilename,
   subscribePushStatus,
   subscribeSettings,
@@ -58,10 +60,12 @@ export default function PopupView({
 }: PopupViewProps) {
   const filenameId = useId();
   const folderId = useId();
+  const tagsId = useId();
 
   const [settings, setSettings] = useState<ExtensionSettings | null>(null);
   const [filename, setFilename] = useState(() => sanitizePdfFilename(defaultTitle));
   const [folder, setFolder] = useState("/Web Articles");
+  const [tagsInput, setTagsInput] = useState("");
   const [filenameError, setFilenameError] = useState("");
   const [status, setStatus] = useState<PushJobStatus>(getIdlePushStatus);
 
@@ -75,6 +79,7 @@ export default function PopupView({
           ? loaded.lastUsedFolder
           : loaded.defaultFolder;
       setFolder(initialFolder || "");
+      setTagsInput(loaded.defaultTags || "");
     });
     loadPushStatus().then((loadedStatus) => {
       if (!active) return;
@@ -108,8 +113,11 @@ export default function PopupView({
 
     const safeName = sanitizePdfFilename(trimmedName);
     const normalizedFolder = normalizeFolderPath(folder);
+    const normalizedTags = normalizeTagList(tagsInput);
+    const formattedTags = formatTagsInput(normalizedTags);
     setFilename(safeName);
     setFolder(normalizedFolder);
+    setTagsInput(formattedTags);
 
     const ch = (
       globalThis as unknown as {
@@ -129,6 +137,7 @@ export default function PopupView({
           payload: {
             filename: safeName,
             folder: normalizedFolder,
+            tags: normalizedTags,
           },
         });
         return;
@@ -146,6 +155,7 @@ export default function PopupView({
     await runPushPipeline({
       filename: safeName,
       folder: normalizedFolder,
+      tags: normalizedTags,
       settings: activeSettings,
       pdfBytes,
     });
@@ -248,6 +258,23 @@ export default function PopupView({
           />
           <p className={styles.helperText}>
             Leave blank for My Files root. Missing subfolders are created automatically.
+          </p>
+        </div>
+
+        <div className={styles.fieldGroup}>
+          <label htmlFor={tagsId} className={styles.label}>
+            Tags (optional)
+          </label>
+          <Form.Control
+            id={tagsId}
+            type="text"
+            value={tagsInput}
+            disabled={isBusy}
+            onChange={(e) => setTagsInput(e.target.value)}
+            placeholder="Research, Web Capture"
+          />
+          <p className={styles.helperText}>
+            Comma-separated tags sync to Documents and tablet metadata.
           </p>
         </div>
 
@@ -369,6 +396,12 @@ export default function PopupView({
                 {status.debuggerDetached ? "Detached" : "Active"}
               </span>
             </div>
+            {status.tags && status.tags.length > 0 && (
+              <div className={styles.metricItem} style={{ gridColumn: "1 / -1" }}>
+                <span className={styles.metricKey}>Tags</span>
+                <span className={styles.metricVal}>{status.tags.join(", ")}</span>
+              </div>
+            )}
           </div>
         )}
 

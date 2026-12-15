@@ -11,6 +11,7 @@ export interface ExtensionSettings {
   authHeaderName: string;
   rememberLastFolder: boolean;
   lastUsedFolder: string;
+  defaultTags: string;
   themePreference: ThemePreference;
 }
 
@@ -32,6 +33,7 @@ export interface PushJobStatus {
   httpStatus?: number;
   debuggerDetached?: boolean;
   documentId?: string;
+  tags?: string[];
   message?: string;
   actionHint?: string;
 }
@@ -78,6 +80,8 @@ export interface ForkUploadAdaptation {
   folderFieldName?: string;
   parentFieldName?: string;
   folderHeaderName?: string;
+  tagsFieldName?: string;
+  tagsHeaderName?: string;
   extraFields?: Record<string, string>;
 }
 
@@ -85,6 +89,7 @@ export interface UploadPdfOptions {
   pdfBytes: Uint8Array;
   filename: string;
   folder?: string;
+  tags?: string | string[];
   settings: ExtensionSettings;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
@@ -96,6 +101,7 @@ export interface UploadPdfResult {
   httpStatus: number;
   filename: string;
   folder: string;
+  tags: string[];
   sizeBytes: number;
   durationMs: number;
   documentId?: string;

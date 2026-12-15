@@ -1,0 +1,22 @@
+services:
+  rmfakecloud:
+    image: ghcr.io/your-org/rmfakecloud:latest
+    container_name: rmfakecloud
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      DATA_DIR: /data
+      JWT_SECRET_KEY: "${JWT_SECRET_KEY:?Set a strong 32+ character JWT_SECRET_KEY}"
+      ALLOW_REGISTRATION: "false"
+      LEGACY_IMPORT_ENABLED: "true"
+      # Optional: point to an explicit legacy folder or config file if mounted separately
+      # LEGACY_DATA_DIR: /legacy-data
+      # LEGACY_CONFIG_PATH: /legacy-data/rmfakecloud.json
+      TRUSTED_PROXY_RANGES: loopback,linklocal,uniquelocal
+    volumes:
+      - /mnt/pool/apps/rmfakecloud/data:/data
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"

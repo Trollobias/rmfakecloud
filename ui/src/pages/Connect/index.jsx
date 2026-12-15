@@ -1,43 +1,149 @@
-import React, { useState, useLayoutEffect } from "react";
+import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { Button } from "react-bootstrap";
 import { FaRepeat } from "react-icons/fa6";
-import { BsCheck2, BsClipboard, BsExclamationCircle } from "react-icons/bs";
+import {
+  BsCheck2,
+  BsClipboard,
+  BsExclamationCircle,
+  BsExclamationTriangle,
+  BsTablet,
+  BsTrash,
+} from "react-icons/bs";
 import { toast } from "react-toastify";
 import apiservice from "../../services/api.service";
+import ConfirmModal from "../../components/ConfirmModal";
 import { CardSkeleton } from "../../components/SkeletonBlock";
+import styles from "./Connect.module.scss";
 
-export default function CodeGenerator() {
+function formatPairedDate(isoString) {
+  const ts = Date.parse(isoString);
+  if (!Number.isFinite(ts)) return "Unknown date";
+  return new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(new Date(ts));
+}
+
+export default function ConnectPage() {
   const [code, setCode] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [copied, setCopied] = useState(false);
+  const [codeLoading, setCodeLoading] = useState(true);
+  const [codeError, setCodeError] = useState("");
+  const [copiedCode, setCopiedCode] = useState(false);
 
-  const newCode = async () => {
-    setLoading(true);
-    setError("");
-    setCopied(false);
+  const [devices, setDevices] = useState([]);
+  const [devicesLoading, setDevicesLoading] = useState(true);
+  const [devicesError, setDevicesError] = useState("");
+
+  const [deviceToRemove, setDeviceToRemove] = useState(null);
+  const [removing, setRemoving] = useState(false);
+
+  const [copiedSnippet, setCopiedSnippet] = useState(false);
+
+  const serverHost = useMemo(() => {
+    if (typeof window === "undefined") return "<SERVER_IP>";
+    const host = window.location.hostname;
+    if (!host || host === "localhost" || host === "127.0.0.1") {
+      return "<SERVER_IP>";
+    }
+    return host;
+  }, []);
+
+  const sshSnippet = useMemo(
+    () =>
+      [
+        "# 1. Connect to your tablet (Settings -> General -> Help -> Copyrights)",
+        "ssh root@<TABLET_IP>",
+        "",
+        "# 2. Allow writes on read-only OS 3.x+ / Paper Pro systems",
+        "mount -o remount,rw /",
+        "",
+        "# 3. Point reMarkable cloud hosts to your server (replace if behind LAN IP)",
+        `SERVER_TARGET="${serverHost}"`,
+        'cat <<EOF >> /etc/hosts',
+        "$SERVER_TARGET hwr-production-dot-remarkable-production.appspot.com",
+        "$SERVER_TARGET service-manager-production-dot-remarkable-production.appspot.com",
+        "$SERVER_TARGET local.appspot.com",
+        "$SERVER_TARGET my.remarkable.com",
+        "$SERVER_TARGET ping.remarkable.com",
+        "EOF",
+        "",
+        "# 4. If using self-signed HTTPS, copy your root CA .crt first, then run:",
+        "# cp rmfakecloud.crt /usr/local/share/ca-certificates/rmfakecloud.crt && update-ca-certificates",
+        "",
+        "# 5. Restore read-only mode and restart the tablet UI",
+        "mount -o remount,ro /",
+        "systemctl restart xochitl",
+      ].join("\n"),
+    [serverHost]
+  );
+
+  const generateCode = useCallback(async () => {
+    setCodeLoading(true);
+    setCodeError("");
+    setCopiedCode(false);
     try {
       const nextCode = await apiservice.getCode();
       setCode(nextCode);
     } catch (e) {
-      setError(e.message || "Unable to generate pairing code.");
+      setCodeError(e.message || "Unable to generate pairing code.");
     } finally {
-      setLoading(false);
+      setCodeLoading(false);
     }
-  };
-
-  useLayoutEffect(() => {
-    newCode();
   }, []);
+
+  const fetchDevices = useCallback(async () => {
+    setDevicesLoading(true);
+    setDevicesError("");
+    try {
+      const list = await apiservice.listDevices();
+      setDevices(Array.isArray(list) ? list : []);
+    } catch (e) {
+      setDevicesError(e.message || "Unable to load paired devices.");
+    } finally {
+      setDevicesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    generateCode();
+    fetchDevices();
+  }, [generateCode, fetchDevices]);
 
   const copyCode = async () => {
     if (!code) return;
     try {
       await navigator.clipboard.writeText(code);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 2000);
     } catch {
       toast.error("Copy failed. Select and copy the pairing code manually.");
+    }
+  };
+
+  const copySnippet = async () => {
+    try {
+      await navigator.clipboard.writeText(sshSnippet);
+      setCopiedSnippet(true);
+      setTimeout(() => setCopiedSnippet(false), 2000);
+    } catch {
+      toast.error("Copy failed. Select and copy the commands manually.");
+    }
+  };
+
+  const handleConfirmRemove = async () => {
+    if (!deviceToRemove) return;
+    setRemoving(true);
+    try {
+      await apiservice.revokeDevice(deviceToRemove.deviceId);
+      setDevices((prev) =>
+        prev.filter((d) => d.deviceId !== deviceToRemove.deviceId)
+      );
+      toast.success(`Removed ${deviceToRemove.deviceDesc || "device"}.`);
+      setDeviceToRemove(null);
+    } catch (e) {
+      toast.error(e.message || "Failed to remove device.");
+    } finally {
+      setRemoving(false);
     }
   };
 
@@ -47,85 +153,380 @@ export default function CodeGenerator() {
         <div>
           <h1 className="rm-page-title">Connect Device</h1>
           <p className="rm-page-subtitle">
-            Pair a reMarkable tablet or desktop client with this server using a one-time registration code.
+            Pair a reMarkable 1, reMarkable 2, or reMarkable Paper Pro tablet
+            with this server using a one-time pairing code.
           </p>
         </div>
       </div>
 
-      <div style={{ maxWidth: "560px" }}>
-        {error ? (
-          <div className="rm-status-banner is-error mb-4 justify-content-between flex-wrap" role="alert">
-            <div className="d-flex align-items-start gap-2">
-              <BsExclamationCircle size={18} aria-hidden="true" className="mt-1 flex-shrink-0" />
-              <div>
-                <strong>Failed to generate code.</strong> {error}
+      <div className={styles.layout}>
+        <div className={styles.column}>
+          {codeError ? (
+            <div
+              className="rm-status-banner is-error justify-content-between flex-wrap"
+              role="alert"
+            >
+              <div className="d-flex align-items-start gap-2">
+                <BsExclamationCircle
+                  size={18}
+                  aria-hidden="true"
+                  className="mt-1 flex-shrink-0"
+                />
+                <div>
+                  <strong>Failed to generate code.</strong> {codeError}
+                </div>
               </div>
+              <Button variant="primary" size="sm" onClick={generateCode}>
+                Retry
+              </Button>
             </div>
-            <Button variant="primary" size="sm" onClick={newCode}>
-              Retry
-            </Button>
-          </div>
-        ) : loading ? (
-          <CardSkeleton lines={3} />
-        ) : (
-          <div className="rm-card p-4 d-flex flex-column gap-4">
-            <div>
-              <div
-                className="mb-2"
-                style={{ fontSize: "0.875rem", fontWeight: 600, color: "var(--rm-text-secondary)" }}
-              >
-                One-Time Pairing Code
+          ) : codeLoading ? (
+            <CardSkeleton lines={3} />
+          ) : (
+            <section className="rm-card p-4 d-flex flex-column gap-4" aria-labelledby="pairing-code-heading">
+              <div>
+                <div className="d-flex align-items-baseline justify-content-between gap-2 mb-2 flex-wrap">
+                  <h2
+                    id="pairing-code-heading"
+                    className="m-0"
+                    style={{
+                      fontSize: "0.9375rem",
+                      fontWeight: 600,
+                      color: "var(--rm-text)",
+                    }}
+                  >
+                    One-Time Pairing Code
+                  </h2>
+                  <span
+                    className="tabular-nums"
+                    style={{
+                      fontSize: "0.8125rem",
+                      color: "var(--rm-text-muted)",
+                    }}
+                  >
+                    Valid for 10 min
+                  </span>
+                </div>
+                <div className={`rm-mono tabular-nums ${styles.codeBox}`}>
+                  {code}
+                </div>
               </div>
-              <div
-                className="rm-mono tabular-nums p-3 rounded text-center"
+
+              <div className="d-flex flex-wrap gap-2">
+                <Button
+                  variant="primary"
+                  onClick={generateCode}
+                  className="d-inline-flex align-items-center gap-2"
+                >
+                  <FaRepeat aria-hidden="true" />
+                  <span>Generate Code</span>
+                </Button>
+                <Button
+                  variant="outline-secondary"
+                  onClick={copyCode}
+                  className="d-inline-flex align-items-center gap-2"
+                >
+                  {copiedCode ? (
+                    <BsCheck2 aria-hidden="true" />
+                  ) : (
+                    <BsClipboard aria-hidden="true" />
+                  )}
+                  <span>{copiedCode ? "Copied" : "Copy Code"}</span>
+                </Button>
+              </div>
+
+              <p
+                className="mb-0"
                 style={{
-                  fontSize: "clamp(1.25rem, 4vw, 2rem)",
+                  fontSize: "0.875rem",
+                  color: "var(--rm-text-secondary)",
+                  lineHeight: 1.5,
+                }}
+              >
+                Enter this 8-character code on your tablet under{" "}
+                <strong>Settings → Account → Connect to reMarkable cloud</strong>{" "}
+                after pointing the tablet to this server.
+              </p>
+            </section>
+          )}
+
+          {devicesError ? (
+            <div
+              className="rm-status-banner is-error justify-content-between flex-wrap"
+              role="alert"
+            >
+              <div className="d-flex align-items-start gap-2">
+                <BsExclamationCircle
+                  size={18}
+                  aria-hidden="true"
+                  className="mt-1 flex-shrink-0"
+                />
+                <div>
+                  <strong>Could not load paired devices.</strong> {devicesError}
+                </div>
+              </div>
+              <Button variant="primary" size="sm" onClick={fetchDevices}>
+                Retry
+              </Button>
+            </div>
+          ) : devicesLoading ? (
+            <CardSkeleton lines={3} />
+          ) : (
+            <section
+              className="rm-card p-4 d-flex flex-column gap-3"
+              aria-labelledby="paired-devices-heading"
+            >
+              <div className="d-flex align-items-center justify-content-between gap-2 flex-wrap">
+                <div>
+                  <h2
+                    id="paired-devices-heading"
+                    className="m-0"
+                    style={{
+                      fontSize: "1rem",
+                      fontWeight: 600,
+                      color: "var(--rm-text)",
+                    }}
+                  >
+                    Paired Devices{" "}
+                    <span
+                      className="tabular-nums"
+                      style={{
+                        color: "var(--rm-text-muted)",
+                        fontWeight: 500,
+                        fontSize: "0.875rem",
+                      }}
+                    >
+                      ({devices.length})
+                    </span>
+                  </h2>
+                </div>
+                <Button
+                  variant="outline-secondary"
+                  size="sm"
+                  onClick={fetchDevices}
+                  className="d-inline-flex align-items-center gap-2"
+                >
+                  <FaRepeat aria-hidden="true" />
+                  <span>Refresh</span>
+                </Button>
+              </div>
+
+              {devices.length === 0 ? (
+                <div className="rm-empty-state">
+                  <h3>No devices paired yet</h3>
+                  <p>
+                    Once you enter a pairing code on your tablet, it appears
+                    here with its registration timestamp.
+                  </p>
+                </div>
+              ) : (
+                <div className={styles.deviceList}>
+                  {devices.map((device) => (
+                    <div key={device.deviceId} className={styles.deviceRow}>
+                      <div className={styles.deviceMeta}>
+                        <BsTablet
+                          size={18}
+                          aria-hidden="true"
+                          className={styles.deviceIcon}
+                        />
+                        <div className="min-w-0">
+                          <div className={styles.deviceTitle}>
+                            {device.deviceDesc || "remarkable"}
+                          </div>
+                          <div className={`rm-mono tabular-nums ${styles.deviceSub}`}>
+                            ID {device.deviceId}
+                          </div>
+                          <div className={`tabular-nums ${styles.deviceSub}`}>
+                            Paired {formatPairedDate(device.pairedAt)}
+                          </div>
+                        </div>
+                      </div>
+                      <Button
+                        variant="outline-danger"
+                        size="sm"
+                        onClick={() => setDeviceToRemove(device)}
+                        aria-label={`Remove ${device.deviceDesc || "device"}`}
+                        className="d-inline-flex align-items-center gap-1 flex-shrink-0"
+                      >
+                        <BsTrash aria-hidden="true" />
+                        <span>Remove</span>
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+
+        <div className={styles.column}>
+          <div className="rm-status-banner is-warning" role="note">
+            <BsExclamationTriangle
+              size={18}
+              aria-hidden="true"
+              className="mt-1 flex-shrink-0"
+              style={{ color: "var(--rm-warning)" }}
+            />
+            <div className="rm-prose" style={{ fontSize: "0.9375rem" }}>
+              <strong>Back up local notebooks before enabling Developer Mode.</strong>{" "}
+              On <strong>reMarkable Paper Pro</strong> and newer firmware, SSH
+              requires enabling <strong>Developer Mode</strong>, which
+              factory-resets the tablet. Find your IP address and{" "}
+              <code>root</code> password under{" "}
+              <strong>Settings → General → Help → Copyrights and licenses</strong>{" "}
+              (or <strong>About → Copyrights and licenses</strong>).
+            </div>
+          </div>
+
+          <section
+            className="rm-card p-4 d-flex flex-column gap-4"
+            aria-labelledby="tablet-setup-heading"
+          >
+            <div>
+              <h2
+                id="tablet-setup-heading"
+                className="m-0 mb-1"
+                style={{
+                  fontSize: "1.125rem",
                   fontWeight: 700,
-                  letterSpacing: "0.14em",
-                  overflowWrap: "anywhere",
-                  backgroundColor: "var(--rm-surface-alt)",
-                  border: "1px solid var(--rm-border-subtle)",
+                  fontFamily: "var(--rm-font-display)",
                   color: "var(--rm-text)",
                 }}
               >
-                {code}
-              </div>
+                Tablet Setup Walkthrough
+              </h2>
+              <p
+                className="mb-0"
+                style={{
+                  fontSize: "0.9375rem",
+                  color: "var(--rm-text-secondary)",
+                }}
+              >
+                Follow these steps for reMarkable 1, reMarkable 2, and
+                reMarkable Paper Pro.
+              </p>
             </div>
 
-            <div className="d-flex flex-wrap gap-2">
-              <Button
-                variant="primary"
-                onClick={newCode}
-                className="d-inline-flex align-items-center gap-2"
-              >
-                <FaRepeat aria-hidden="true" />
-                <span>Generate Code</span>
-              </Button>
-              <Button
-                variant="outline-secondary"
-                onClick={copyCode}
-                className="d-inline-flex align-items-center gap-2"
-              >
-                {copied ? <BsCheck2 aria-hidden="true" /> : <BsClipboard aria-hidden="true" />}
-                <span>{copied ? "Copied" : "Copy Code"}</span>
-              </Button>
-            </div>
+            <ol className={styles.stepList}>
+              <li className={styles.stepItem}>
+                <span className={`tabular-nums ${styles.stepNumber}`} aria-hidden="true">
+                  1
+                </span>
+                <div className={styles.stepBody}>
+                  <div className={styles.stepHeading}>
+                    Back up &amp; verify SSH credentials
+                  </div>
+                  <p className={styles.stepText}>
+                    Back up unsynced notebooks first. Confirm your{" "}
+                    <code>root</code> password and tablet IP (Wi-Fi or USB{" "}
+                    <code>10.11.99.1</code>) under{" "}
+                    <strong>Copyrights and licenses</strong>. Make sure this
+                    server is reachable over trusted LAN, VPN, or HTTPS.
+                  </p>
+                </div>
+              </li>
 
-            <div className="rm-prose" style={{ fontSize: "0.9375rem", color: "var(--rm-text-secondary)" }}>
-              <div className="fw-semibold mb-2" style={{ color: "var(--rm-text)" }}>
-                How to pair
-              </div>
-              <ol className="mb-0 ps-3 d-flex flex-column gap-1">
-                <li>
-                  Open <strong>Settings → Account</strong> on your tablet or desktop client.
-                </li>
-                <li>Select the option to pair with a one-time code.</li>
-                <li>Enter the code shown above and confirm.</li>
-              </ol>
-            </div>
-          </div>
-        )}
+              <li className={styles.stepItem}>
+                <span className={`tabular-nums ${styles.stepNumber}`} aria-hidden="true">
+                  2
+                </span>
+                <div className={styles.stepBody}>
+                  <div className={styles.stepHeading}>
+                    Connect via SSH &amp; point cloud hosts to this server
+                  </div>
+                  <p className={styles.stepText}>
+                    Run the tablet installer client or map the five reMarkable
+                    domains in <code>/etc/hosts</code>. If you use self-signed
+                    HTTPS, install your root CA in{" "}
+                    <code>/usr/local/share/ca-certificates/</code> and run{" "}
+                    <code>update-ca-certificates</code> before restarting{" "}
+                    <code>xochitl</code>.
+                  </p>
+
+                  <div className={styles.snippetWrap}>
+                    <div className={styles.snippetHeader}>
+                      <span className={styles.snippetLabel}>
+                        Tablet SSH Commands
+                      </span>
+                      <Button
+                        variant="outline-secondary"
+                        size="sm"
+                        onClick={copySnippet}
+                        className="d-inline-flex align-items-center gap-2"
+                      >
+                        {copiedSnippet ? (
+                          <BsCheck2 aria-hidden="true" />
+                        ) : (
+                          <BsClipboard aria-hidden="true" />
+                        )}
+                        <span>
+                          {copiedSnippet ? "Copied" : "Copy Commands"}
+                        </span>
+                      </Button>
+                    </div>
+                    <pre className={styles.snippetPre}>
+                      <code>{sshSnippet}</code>
+                    </pre>
+                  </div>
+                </div>
+              </li>
+
+              <li className={styles.stepItem}>
+                <span className={`tabular-nums ${styles.stepNumber}`} aria-hidden="true">
+                  3
+                </span>
+                <div className={styles.stepBody}>
+                  <div className={styles.stepHeading}>
+                    Enter the pairing code &amp; confirm sync
+                  </div>
+                  <p className={styles.stepText}>
+                    On the tablet, open{" "}
+                    <strong>Settings → Account → Connect to reMarkable cloud</strong>{" "}
+                    (or <strong>Pair</strong>) and enter the 8-character code
+                    above. Click <strong>Refresh</strong> under{" "}
+                    <strong>Paired Devices</strong> to confirm registration,
+                    then upload a test PDF in <strong>Documents</strong> to
+                    verify sync.
+                  </p>
+                </div>
+              </li>
+
+              <li className={`${styles.stepItem} ${styles.sectionDivider}`}>
+                <span className={`tabular-nums ${styles.stepNumber}`} aria-hidden="true">
+                  4
+                </span>
+                <div className={styles.stepBody}>
+                  <div className={styles.stepHeading}>
+                    Reverting back to official reMarkable Cloud
+                  </div>
+                  <p className={styles.stepText}>
+                    Unpair under <strong>Settings → Account</strong>, SSH in
+                    with <code>mount -o remount,rw /</code>, remove the added{" "}
+                    <code>/etc/hosts</code> lines (and{" "}
+                    <code>/usr/local/share/ca-certificates/rmfakecloud.crt</code>{" "}
+                    plus <code>update-ca-certificates --fresh</code> if added),
+                    remount <code>ro</code>, and run{" "}
+                    <code>systemctl restart xochitl</code>. See{" "}
+                    <code>HOW_TO_USE.md</code> for full troubleshooting details.
+                  </p>
+                </div>
+              </li>
+            </ol>
+          </section>
+        </div>
       </div>
+
+      <ConfirmModal
+        show={Boolean(deviceToRemove)}
+        title="Remove paired device?"
+        message={`Remove "${deviceToRemove?.deviceDesc || "device"}" (${deviceToRemove?.deviceId || ""}) from your paired devices list?`}
+        confirmLabel="Remove device"
+        cancelLabel="Keep device"
+        variant="danger"
+        busy={removing}
+        onConfirm={handleConfirmRemove}
+        onCancel={() => setDeviceToRemove(null)}
+      />
     </div>
   );
 }

@@ -5,7 +5,7 @@ import {
   getSortedRowModel,
   flexRender,
 } from "@tanstack/react-table";
-import { BsFolderPlus } from "react-icons/bs";
+import { BsFolderPlus, BsTag } from "react-icons/bs";
 import FileIcon from "./FileIcon";
 import moment from "moment";
 import styles from "./Documents.module.scss";
@@ -25,6 +25,7 @@ export default function FileListViewer({
   selectedIds = [],
   onSelectItem,
   onToggleSelectAll,
+  onEditTags,
   isTrash = false,
 }) {
   const allSelected = files.length > 0 && files.every((f) => selectedIds.includes(f.id));
@@ -72,26 +73,52 @@ export default function FileListViewer({
         header: "Name",
         cell: ({ row }) => {
           const item = row.original;
+          const tags = Array.isArray(item.data.tags) ? item.data.tags : [];
           const sizeLabel = !item.isLeaf
             ? `${item.children?.length || 0} items`
             : formatBytes(item.data.size);
           return (
             <div className={styles.nameCol}>
-              <button
-                type="button"
-                className={`${styles.nameTrigger} ${!item.isLeaf ? styles.isFolder : ""}`}
-                onClick={() => onSelect(item)}
-              >
-                <FileIcon file={item.data} />
-                <span className="min-width-0 flex-grow-1" style={{ minWidth: 0 }}>
-                  <span className={`${styles.nameText} d-block`}>
-                    {item.data.name}
+              <div className="d-flex align-items-center gap-2">
+                <button
+                  type="button"
+                  className={`${styles.nameTrigger} ${!item.isLeaf ? styles.isFolder : ""}`}
+                  onClick={() => onSelect(item)}
+                >
+                  <FileIcon file={item.data} />
+                  <span className="min-width-0 flex-grow-1" style={{ minWidth: 0 }}>
+                    <span className={`${styles.nameText} d-block`}>
+                      {item.data.name}
+                    </span>
+                    {tags.length > 0 && (
+                      <span className={styles.docTagRow}>
+                        {tags.map((tag) => (
+                          <span key={tag} className={styles.docTagBadge}>
+                            <BsTag size={11} aria-hidden="true" />
+                            <span>{tag}</span>
+                          </span>
+                        ))}
+                      </span>
+                    )}
+                    <span className={`${styles.compactMeta} tabular-nums`}>
+                      {sizeLabel} · {moment(item.data.lastModified).format("L")}
+                    </span>
                   </span>
-                  <span className={`${styles.compactMeta} tabular-nums`}>
-                    {sizeLabel} · {moment(item.data.lastModified).format("L")}
-                  </span>
-                </span>
-              </button>
+                </button>
+                {onEditTags && !isTrash && (
+                  <button
+                    type="button"
+                    className={styles.rowTagBtn}
+                    onClick={() => onEditTags(item)}
+                    aria-label={`Edit tags for ${item.data.name}`}
+                  >
+                    <BsTag size={13} aria-hidden="true" />
+                    <span className="d-none d-md-inline">
+                      {tags.length > 0 ? "Edit" : "Tag"}
+                    </span>
+                  </button>
+                )}
+              </div>
             </div>
           );
         },
@@ -136,7 +163,7 @@ export default function FileListViewer({
         sortDescFirst: true,
       },
     ],
-    [allSelected, files.length, onSelect, onSelectItem, onToggleSelectAll, selectedIds]
+    [allSelected, files.length, isTrash, onEditTags, onSelect, onSelectItem, onToggleSelectAll, selectedIds]
   );
 
   const table = useReactTable({
@@ -169,6 +196,7 @@ export default function FileListViewer({
       <div className={styles.fileGrid}>
         {files.map((item) => {
           const checked = selectedIds.includes(item.id);
+          const tags = Array.isArray(item.data.tags) ? item.data.tags : [];
           return (
             <div
               key={item.id}
@@ -184,14 +212,26 @@ export default function FileListViewer({
                     onChange={() => onSelectItem && onSelectItem(item.id)}
                   />
                 </label>
-                <span
-                  className="tabular-nums"
-                  style={{ fontSize: "0.75rem", color: "var(--rm-text-muted)" }}
-                >
-                  {item.isLeaf
-                    ? formatBytes(item.data.size)
-                    : `${item.children?.length || 0} items`}
-                </span>
+                <div className="d-flex align-items-center gap-1">
+                  {onEditTags && !isTrash && (
+                    <button
+                      type="button"
+                      className={styles.rowTagBtn}
+                      onClick={() => onEditTags(item)}
+                      aria-label={`Edit tags for ${item.data.name}`}
+                    >
+                      <BsTag size={12} aria-hidden="true" />
+                    </button>
+                  )}
+                  <span
+                    className="tabular-nums"
+                    style={{ fontSize: "0.75rem", color: "var(--rm-text-muted)" }}
+                  >
+                    {item.isLeaf
+                      ? formatBytes(item.data.size)
+                      : `${item.children?.length || 0} items`}
+                  </span>
+                </div>
               </div>
               <button
                 type="button"
@@ -207,6 +247,16 @@ export default function FileListViewer({
                     {item.data.name}
                   </span>
                 </div>
+                {tags.length > 0 && (
+                  <div className={styles.docTagRow}>
+                    {tags.map((tag) => (
+                      <span key={tag} className={styles.docTagBadge}>
+                        <BsTag size={11} aria-hidden="true" />
+                        <span>{tag}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
                 <span
                   className="tabular-nums"
                   style={{ fontSize: "0.75rem", color: "var(--rm-text-muted)" }}

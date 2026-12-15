@@ -1,6 +1,7 @@
 import {
   normalizeBaseUrl,
   normalizeFolderPath,
+  normalizeTagList,
   normalizeUploadPath,
   sanitizeHeaderName,
   sanitizePdfFilename,
@@ -357,6 +358,7 @@ export async function uploadPdfToRmfakecloud(
     pdfBytes,
     filename,
     folder,
+    tags,
     settings,
     timeoutMs = UPLOAD_TIMEOUT_MS,
     fetchImpl = fetch,
@@ -385,6 +387,9 @@ export async function uploadPdfToRmfakecloud(
   const endpointUrl = `${urlCheck.url}${uploadPath}`;
   const safeFilename = sanitizePdfFilename(filename);
   const normalizedFolder = normalizeFolderPath(folder || "");
+  const normalizedTags = normalizeTagList(
+    tags !== undefined ? tags : settings.defaultTags
+  );
 
   const { headers, credentials } = buildAuthHeaders(settings);
   const adaptation: Required<
@@ -396,6 +401,8 @@ export async function uploadPdfToRmfakecloud(
       | "folderFieldName"
       | "parentFieldName"
       | "folderHeaderName"
+      | "tagsFieldName"
+      | "tagsHeaderName"
     >
   > = {
     bodyMode: forkAdaptation?.bodyMode || "multipart",
@@ -404,10 +411,15 @@ export async function uploadPdfToRmfakecloud(
     folderFieldName: forkAdaptation?.folderFieldName || "folder",
     parentFieldName: forkAdaptation?.parentFieldName || "parent",
     folderHeaderName: forkAdaptation?.folderHeaderName || "X-RMFC-Folder",
+    tagsFieldName: forkAdaptation?.tagsFieldName || "tags",
+    tagsHeaderName: forkAdaptation?.tagsHeaderName || "X-RMFC-Tags",
   };
 
   if (normalizedFolder) {
     headers[adaptation.folderHeaderName] = normalizedFolder;
+  }
+  if (normalizedTags.length > 0) {
+    headers[adaptation.tagsHeaderName] = normalizedTags.join(", ");
   }
 
   const pdfBlob = new Blob([new Uint8Array(pdfBytes)], {
@@ -426,6 +438,9 @@ export async function uploadPdfToRmfakecloud(
     if (normalizedFolder) {
       formData.append(adaptation.folderFieldName, normalizedFolder);
       formData.append(adaptation.parentFieldName, normalizedFolder);
+    }
+    if (normalizedTags.length > 0) {
+      formData.append(adaptation.tagsFieldName, JSON.stringify(normalizedTags));
     }
     if (forkAdaptation?.extraFields) {
       for (const [k, v] of Object.entries(forkAdaptation.extraFields)) {
@@ -457,15 +472,22 @@ export async function uploadPdfToRmfakecloud(
 
     let documentId: string | undefined;
     let serverMessage: string | undefined;
+    let responseTags = normalizedTags;
     try {
       const parsed = JSON.parse(rawBody) as
-        | { id?: string; message?: string }
-        | Array<{ id?: string }>;
+        | { id?: string; message?: string; tags?: unknown }
+        | Array<{ id?: string; tags?: unknown }>;
       if (Array.isArray(parsed) && parsed[0]?.id) {
         documentId = String(parsed[0].id);
+        if (Array.isArray(parsed[0].tags)) {
+          responseTags = normalizeTagList(parsed[0].tags);
+        }
       } else if (parsed && !Array.isArray(parsed)) {
         if (parsed.id) documentId = String(parsed.id);
         if (parsed.message) serverMessage = String(parsed.message);
+        if (Array.isArray(parsed.tags)) {
+          responseTags = normalizeTagList(parsed.tags);
+        }
       }
     } catch {
       // Plain text 2xx response
@@ -476,6 +498,7 @@ export async function uploadPdfToRmfakecloud(
       httpStatus: res.status,
       filename: safeFilename,
       folder: normalizedFolder || "/",
+      tags: responseTags,
       sizeBytes: pdfBytes.byteLength,
       durationMs,
       documentId,

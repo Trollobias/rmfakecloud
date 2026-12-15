@@ -3,7 +3,7 @@ import apiservice from "../../services/api.service";
 import { useEffect, useState } from "react";
 import { useParams, useHistory } from "react-router-dom";
 import { Button, Form, InputGroup, Offcanvas } from "react-bootstrap";
-import { BsExclamationCircle, BsSearch, BsX } from "react-icons/bs";
+import { BsExclamationCircle, BsSearch, BsTag, BsX } from "react-icons/bs";
 import { toast } from "react-toastify";
 
 import File from "./File";
@@ -19,6 +19,8 @@ export default function DocumentList() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [counter, setCounter] = useState(0);
   const [entries, setEntries] = useState([]);
+  const [availableTags, setAvailableTags] = useState([]);
+  const [activeTag, setActiveTag] = useState("");
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
 
@@ -44,13 +46,25 @@ export default function DocumentList() {
     setCounter((prev) => prev + 1);
   };
 
+  const handleToggleTagFilter = (tag) => {
+    setActiveTag((prev) =>
+      prev.toLowerCase() === tag.toLowerCase() ? "" : tag
+    );
+  };
+
   useEffect(() => {
     let active = true;
     const loadDocs = async () => {
       try {
         setLoadError("");
-        const { Trash, Entries } = await apiservice.listDocument();
+        const [docRes, tagRes] = await Promise.all([
+          apiservice.listDocument(activeTag),
+          apiservice.listTags().catch(() => []),
+        ]);
         if (!active) return;
+
+        const { Trash, Entries } = docRes || {};
+        setAvailableTags(Array.isArray(tagRes) ? tagRes : []);
 
         const root = {
           id: "root",
@@ -74,7 +88,7 @@ export default function DocumentList() {
         if (matched) {
           setSelected(matched);
         } else {
-          if (itemId) {
+          if (itemId && !activeTag) {
             toast.warning("Item not found, returning to My Files");
             history.replace("/documents");
           }
@@ -95,7 +109,7 @@ export default function DocumentList() {
     return () => {
       active = false;
     };
-  }, [counter, itemId]);
+  }, [counter, itemId, activeTag]);
 
   const railContent = (
     <>
@@ -170,6 +184,39 @@ export default function DocumentList() {
       </Offcanvas>
 
       <section className={styles.docsMain} aria-label="Document workspace">
+        {availableTags.length > 0 && (
+          <div className={styles.tagFilterBar} role="region" aria-label="Filter documents by tag">
+            <span className={styles.tagFilterHeading}>
+              <BsTag size={14} aria-hidden="true" />
+              <span>Tags:</span>
+            </span>
+            <button
+              type="button"
+              className={`${styles.tagFilterBtn} ${!activeTag ? styles.isActive : ""}`}
+              aria-pressed={!activeTag}
+              onClick={() => setActiveTag("")}
+            >
+              <span>All files</span>
+            </button>
+            {availableTags.map((item) => {
+              const isSelected =
+                activeTag.toLowerCase() === item.tag.toLowerCase();
+              return (
+                <button
+                  key={item.tag}
+                  type="button"
+                  className={`${styles.tagFilterBtn} ${isSelected ? styles.isActive : ""}`}
+                  aria-pressed={isSelected}
+                  onClick={() => handleToggleTagFilter(item.tag)}
+                >
+                  <span>{item.tag}</span>
+                  <span className={styles.tagCount}>({item.count})</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {loading && !selected ? (
           <CardSkeleton lines={4} />
         ) : loadError && !selected ? (
@@ -190,6 +237,8 @@ export default function DocumentList() {
               <File
                 file={selected}
                 onSelect={onSelect}
+                onUpdate={onUpdate}
+                availableTags={availableTags}
                 onOpenDrawer={() => setDrawerOpen(true)}
               />
             )}
@@ -198,6 +247,9 @@ export default function DocumentList() {
                 selection={selected}
                 onSelect={onSelect}
                 onUpdate={onUpdate}
+                availableTags={availableTags}
+                activeTag={activeTag}
+                onClearTagFilter={() => setActiveTag("")}
                 onOpenDrawer={() => setDrawerOpen(true)}
               />
             )}

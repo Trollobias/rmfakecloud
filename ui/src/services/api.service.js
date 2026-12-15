@@ -129,9 +129,14 @@ class ApiServices {
     }).catch(() => {});
   }
 
-  upload(parent, files) {
+  upload(parent, files, tags) {
     const formData = new FormData();
     formData.append("parent", parent);
+    if (Array.isArray(tags) && tags.length > 0) {
+      formData.append("tags", JSON.stringify(tags));
+    } else if (typeof tags === "string" && tags.trim()) {
+      formData.append("tags", tags.trim());
+    }
     files.forEach((f) => {
       const sub = f.name.split(".");
       const ext = sub[sub.length - 1].toLowerCase();
@@ -205,8 +210,9 @@ class ApiServices {
     });
   }
 
-  listDocument() {
-    return fetch(`${constants.ROOT_URL}/documents`, {
+  listDocument(tag = "") {
+    const query = tag ? `?tag=${encodeURIComponent(tag)}` : "";
+    return fetch(`${constants.ROOT_URL}/documents${query}`, {
       method: "GET",
       credentials: "include",
       headers: this.header(),
@@ -215,9 +221,50 @@ class ApiServices {
       return r.json();
     });
   }
+  listTags() {
+    return fetch(`${constants.ROOT_URL}/tags`, {
+      method: "GET",
+      credentials: "include",
+      headers: this.header(),
+    }).then(async (r) => {
+      await handleError(r);
+      return r.json();
+    });
+  }
+  updateDocumentTags(docId, tags) {
+    return fetch(`${constants.ROOT_URL}/documents/${encodeURIComponent(docId)}/tags`, {
+      method: "PATCH",
+      credentials: "include",
+      headers: this.header(),
+      body: JSON.stringify({ tags }),
+    }).then(async (r) => {
+      await handleError(r);
+      return r.json();
+    });
+  }
   getCode() {
     return fetch(`${constants.ROOT_URL}/newcode`, {
       method: "GET",
+      credentials: "include",
+      headers: this.header(),
+    }).then(async (r) => {
+      await handleError(r);
+      return r.json();
+    });
+  }
+  listDevices() {
+    return fetch(`${constants.ROOT_URL}/devices`, {
+      method: "GET",
+      credentials: "include",
+      headers: this.header(),
+    }).then(async (r) => {
+      await handleError(r);
+      return r.json();
+    });
+  }
+  revokeDevice(deviceId) {
+    return fetch(`${constants.ROOT_URL}/devices/${encodeURIComponent(deviceId)}`, {
+      method: "DELETE",
       credentials: "include",
       headers: this.header(),
     }).then(async (r) => {

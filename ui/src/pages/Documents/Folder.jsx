@@ -9,6 +9,7 @@ import {
   BsFolderPlus,
   BsGrid,
   BsListUl,
+  BsTag,
   BsTrash,
 } from "react-icons/bs";
 import { toast } from "react-toastify";
@@ -24,6 +25,9 @@ export default function Folder({
   selection,
   onSelect,
   onUpdate,
+  availableTags = [],
+  activeTag = "",
+  onClearTagFilter,
   onOpenDrawer,
 }) {
   const [listStyle, setListStyle] = useState("list");
@@ -35,6 +39,10 @@ export default function Folder({
   const [restoring, setRestoring] = useState(false);
   const [creating, setCreating] = useState(false);
   const [selectedIds, setSelectedIds] = useState([]);
+  const [tagEditorItem, setTagEditorItem] = useState(null);
+  const [tagDraft, setTagDraft] = useState("");
+  const [savingTags, setSavingTags] = useState(false);
+  const [tagError, setTagError] = useState("");
 
   const dropzoneRef = useRef(null);
   const debounceRef = useRef(null);
@@ -205,6 +213,44 @@ export default function Folder({
     setSelectedIds(allSelected ? [] : items.map((item) => item.id));
   };
 
+  const openTagEditor = (item) => {
+    const existingTags = Array.isArray(item?.data?.tags) ? item.data.tags : [];
+    setTagEditorItem(item);
+    setTagDraft(existingTags.join(", "));
+    setTagError("");
+  };
+
+  const handleTogglePresetTag = (presetTag) => {
+    const parts = tagDraft
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const idx = parts.findIndex((p) => p.toLowerCase() === presetTag.toLowerCase());
+    if (idx >= 0) {
+      parts.splice(idx, 1);
+    } else {
+      parts.push(presetTag);
+    }
+    setTagDraft(parts.join(", "));
+  };
+
+  const onSaveTagsSubmit = async (e) => {
+    e.preventDefault();
+    if (!tagEditorItem) return;
+    try {
+      setSavingTags(true);
+      setTagError("");
+      await apiservice.updateDocumentTags(tagEditorItem.id, tagDraft);
+      toast.success(`Updated tags for "${tagEditorItem.data?.name || "document"}"`);
+      setTagEditorItem(null);
+      onUpdate();
+    } catch (error) {
+      setTagError(error.message || "Failed to update tags.");
+    } finally {
+      setSavingTags(false);
+    }
+  };
+
   if (!folder) {
     return null;
   }
@@ -326,6 +372,19 @@ export default function Folder({
         </div>
       </div>
 
+      {activeTag && (
+        <div className="rm-inline-note d-flex align-items-center justify-content-between gap-2 flex-wrap">
+          <span>
+            Filtered by tag <strong>{activeTag}</strong>
+          </span>
+          {onClearTagFilter && (
+            <Button variant="outline-secondary" size="sm" onClick={onClearTagFilter}>
+              Clear filter
+            </Button>
+          )}
+        </div>
+      )}
+
       {selectedCount === 0 && items.length > 0 && (
         <div id="delete-disabled-hint" className="rm-inline-note">
           {isTrash
@@ -352,6 +411,7 @@ export default function Folder({
         selectedIds={selectedIds}
         onSelectItem={handleSelectItem}
         onToggleSelectAll={handleToggleSelectAll}
+        onEditTags={openTagEditor}
         isTrash={isTrash}
       />
 
@@ -409,6 +469,88 @@ export default function Folder({
             </Button>
             <Button variant="primary" type="submit" disabled={creating}>
               {creating ? "Creating..." : "Create Folder"}
+            </Button>
+          </Modal.Footer>
+        </Form>
+      </Modal>
+
+      <Modal
+        show={Boolean(tagEditorItem)}
+        onHide={() => setTagEditorItem(null)}
+        centered
+        aria-labelledby="edit-tags-title"
+      >
+        <Form onSubmit={onSaveTagsSubmit} noValidate>
+          <Modal.Header closeButton>
+            <Modal.Title id="edit-tags-title" className="fs-5">
+              Edit Tags — {tagEditorItem?.data?.name}
+            </Modal.Title>
+          </Modal.Header>
+          <Modal.Body>
+            <Form.Group controlId="doc-tags-input" className="rm-form-narrow">
+              <Form.Label>Document Tags</Form.Label>
+              <Form.Control
+                autoFocus
+                type="text"
+                value={tagDraft}
+                onChange={(e) => {
+                  setTagDraft(e.target.value);
+                  if (tagError) setTagError("");
+                }}
+                placeholder="Research, Important, Reading"
+              />
+              <Form.Text className="d-block mt-1" style={{ color: "var(--rm-text-muted)" }}>
+                Comma-separated tags (up to 12 tags per item). Synced with tablet .metadata.
+              </Form.Text>
+              {tagError && (
+                <div className="rm-field-error mt-2" role="alert">
+                  <BsExclamationCircle aria-hidden="true" />
+                  <span>{tagError}</span>
+                </div>
+              )}
+            </Form.Group>
+
+            {availableTags.length > 0 && (
+              <div className="mt-3">
+                <span
+                  className="d-block mb-2"
+                  style={{ fontSize: "0.8125rem", fontWeight: 600, color: "var(--rm-text-secondary)" }}
+                >
+                  Quick toggle existing tags
+                </span>
+                <div className="d-flex flex-wrap gap-2">
+                  {availableTags.map((t) => {
+                    const active = tagDraft
+                      .split(",")
+                      .map((s) => s.trim().toLowerCase())
+                      .includes(t.tag.toLowerCase());
+                    return (
+                      <button
+                        key={t.tag}
+                        type="button"
+                        className={`${styles.tagFilterBtn} ${active ? styles.isActive : ""}`}
+                        aria-pressed={active}
+                        onClick={() => handleTogglePresetTag(t.tag)}
+                      >
+                        <BsTag size={12} aria-hidden="true" />
+                        <span>{t.tag}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </Modal.Body>
+          <Modal.Footer>
+            <Button
+              variant="outline-secondary"
+              type="button"
+              onClick={() => setTagEditorItem(null)}
+            >
+              Cancel
+            </Button>
+            <Button variant="primary" type="submit" disabled={savingTags}>
+              {savingTags ? "Saving..." : "Save Tags"}
             </Button>
           </Modal.Footer>
         </Form>

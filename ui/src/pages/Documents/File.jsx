@@ -1,8 +1,8 @@
 import { useState, useEffect, useRef, useMemo } from "react";
-import { Button, Dropdown } from "react-bootstrap";
+import { Button, Dropdown, Form, Modal } from "react-bootstrap";
 import { FaChevronRight, FaChevronLeft } from "react-icons/fa6";
 import { AiOutlineDownload } from "react-icons/ai";
-import { BsArrowLeft, BsFolder2Open, BsExclamationCircle } from "react-icons/bs";
+import { BsArrowLeft, BsFolder2Open, BsExclamationCircle, BsTag } from "react-icons/bs";
 import { toast } from "react-toastify";
 import constants from "../../common/constants";
 
@@ -13,7 +13,13 @@ import styles from "./Documents.module.scss";
 
 import { Document, Page } from "react-pdf";
 
-export default function FileViewer({ file, onSelect, onOpenDrawer }) {
+export default function FileViewer({
+  file,
+  onSelect,
+  onUpdate,
+  availableTags = [],
+  onOpenDrawer,
+}) {
   const { data } = file;
 
   const downloadUrl = `${constants.ROOT_URL}/documents/${file.id}`;
@@ -30,6 +36,9 @@ export default function FileViewer({ file, onSelect, onOpenDrawer }) {
   const [pages, setPages] = useState(1);
   const [height, setHeight] = useState(600);
   const [loadError, setLoadError] = useState("");
+  const [showTagModal, setShowTagModal] = useState(false);
+  const [tagDraft, setTagDraft] = useState("");
+  const [savingTags, setSavingTags] = useState(false);
   const parent = useRef(null);
 
   useEffect(() => {
@@ -150,17 +159,43 @@ export default function FileViewer({ file, onSelect, onOpenDrawer }) {
           )}
         </div>
 
-        <Dropdown align="end">
-          <Dropdown.Toggle variant="primary" className="d-inline-flex align-items-center gap-2">
-            <AiOutlineDownload aria-hidden="true" />
-            <span>Download</span>
-          </Dropdown.Toggle>
-          <Dropdown.Menu>
-            <Dropdown.Item onClick={onDownloadPdf}>Download PDF</Dropdown.Item>
-            <Dropdown.Item onClick={onDownloadRmdoc}>Download .rmdoc</Dropdown.Item>
-          </Dropdown.Menu>
-        </Dropdown>
+        <div className={styles.toolbarGroup}>
+          <Button
+            variant="outline-secondary"
+            size="sm"
+            onClick={() => {
+              setTagDraft((Array.isArray(data.tags) ? data.tags : []).join(", "));
+              setShowTagModal(true);
+            }}
+            className="d-inline-flex align-items-center gap-2"
+          >
+            <BsTag aria-hidden="true" />
+            <span>Edit Tags</span>
+          </Button>
+
+          <Dropdown align="end">
+            <Dropdown.Toggle variant="primary" className="d-inline-flex align-items-center gap-2">
+              <AiOutlineDownload aria-hidden="true" />
+              <span>Download</span>
+            </Dropdown.Toggle>
+            <Dropdown.Menu>
+              <Dropdown.Item onClick={onDownloadPdf}>Download PDF</Dropdown.Item>
+              <Dropdown.Item onClick={onDownloadRmdoc}>Download .rmdoc</Dropdown.Item>
+            </Dropdown.Menu>
+          </Dropdown>
+        </div>
       </div>
+
+      {Array.isArray(data.tags) && data.tags.length > 0 && (
+        <div className={styles.docTagRow} aria-label="Document tags">
+          {data.tags.map((tag) => (
+            <span key={tag} className={styles.docTagBadge}>
+              <BsTag size={11} aria-hidden="true" />
+              <span>{tag}</span>
+            </span>
+          ))}
+        </div>
+      )}
 
       {loadError ? (
         <div className="rm-status-banner is-error" role="alert">
@@ -186,6 +221,96 @@ export default function FileViewer({ file, onSelect, onOpenDrawer }) {
           </Document>
         </div>
       )}
+
+      <Modal
+        show={showTagModal}
+        onHide={() => setShowTagModal(false)}
+        centered
+        aria-labelledby="file-edit-tags-title"
+      >
+        <Form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            try {
+              setSavingTags(true);
+              await apiservice.updateDocumentTags(file.id, tagDraft);
+              toast.success("Updated document tags");
+              setShowTagModal(false);
+              onUpdate?.();
+            } catch (err) {
+              toast.error(err.message || "Failed to update tags");
+            } finally {
+              setSavingTags(false);
+            }
+          }}
+          noValidate
+        >
+          <Modal.Header closeButton>
+            <Modal.Title id="file-edit-tags-title" className="fs-5">
+              Edit Tags — {data.name}
+            </Modal.Title>
+          </Modal.Header>
+          <Modal.Body>
+            <Form.Group controlId="file-tags-input" className="rm-form-narrow">
+              <Form.Label>Document Tags</Form.Label>
+              <Form.Control
+                autoFocus
+                type="text"
+                value={tagDraft}
+                onChange={(e) => setTagDraft(e.target.value)}
+                placeholder="Research, Important, Reading"
+              />
+              <Form.Text className="d-block mt-1" style={{ color: "var(--rm-text-muted)" }}>
+                Comma-separated tags sync to Documents and tablet metadata.
+              </Form.Text>
+            </Form.Group>
+            {availableTags.length > 0 && (
+              <div className="d-flex flex-wrap gap-2 mt-3">
+                {availableTags.map((t) => {
+                  const parts = tagDraft
+                    .split(",")
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                  const active = parts.some(
+                    (p) => p.toLowerCase() === t.tag.toLowerCase()
+                  );
+                  return (
+                    <button
+                      key={t.tag}
+                      type="button"
+                      className={`${styles.tagFilterBtn} ${active ? styles.isActive : ""}`}
+                      aria-pressed={active}
+                      onClick={() => {
+                        const idx = parts.findIndex(
+                          (p) => p.toLowerCase() === t.tag.toLowerCase()
+                        );
+                        if (idx >= 0) parts.splice(idx, 1);
+                        else parts.push(t.tag);
+                        setTagDraft(parts.join(", "));
+                      }}
+                    >
+                      <BsTag size={12} aria-hidden="true" />
+                      <span>{t.tag}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </Modal.Body>
+          <Modal.Footer>
+            <Button
+              variant="outline-secondary"
+              type="button"
+              onClick={() => setShowTagModal(false)}
+            >
+              Cancel
+            </Button>
+            <Button variant="primary" type="submit" disabled={savingTags}>
+              {savingTags ? "Saving..." : "Save Tags"}
+            </Button>
+          </Modal.Footer>
+        </Form>
+      </Modal>
     </>
   );
 }

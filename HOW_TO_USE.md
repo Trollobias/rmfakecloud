@@ -17,17 +17,23 @@ and the **rmfakecloud PDF Pusher** Manifest V3 Chrome extension.
    - [Uploading Files & Creating Folders](#uploading-files--creating-folders)
    - [Deleting, Undoing & Restoring from Trash](#deleting-undoing--restoring-from-trash)
    - [Using Integrations, Connect, Screen Share & Admin](#using-integrations-connect-screen-share--admin)
-3. [Installing & Using rmfakecloud PDF Pusher](#installing--using-rmfakecloud-pdf-pusher)
+3. [Connecting Your reMarkable Tablet (rM1, rM2, Paper Pro)](#connecting-your-remarkable-tablet-rm1-rm2-paper-pro)
+   - [Prerequisites & Safety Warning](#prerequisites--safety-warning)
+   - [Step 1: Back Up & Enable SSH / Developer Mode](#step-1-back-up--enable-ssh--developer-mode)
+   - [Step 2: Connect via SSH & Configure Hosts or Client](#step-2-connect-via-ssh--configure-hosts-or-client)
+   - [Step 3: Enter the One-Time Pairing Code & Verify Sync](#step-3-enter-the-one-time-pairing-code--verify-sync)
+   - [Step 4: Reverting Back to Official reMarkable Cloud](#step-4-reverting-back-to-official-remarkable-cloud)
+4. [Installing & Using rmfakecloud PDF Pusher](#installing--using-rmfakecloud-pdf-pusher)
    - [Building & Loading the Unpacked Extension](#building--loading-the-unpacked-extension)
    - [Configuring Server URL & Authentication](#configuring-server-url--authentication)
    - [Verifying Setup with Test Connection](#verifying-setup-with-test-connection)
    - [Immediate-Effect Toggles](#immediate-effect-toggles)
-4. [Pushing Webpages as PDFs](#pushing-webpages-as-pdfs)
+5. [Pushing Webpages as PDFs](#pushing-webpages-as-pdfs)
    - [Using the Push PDF Popup](#using-the-push-pdf-popup)
    - [Capture Options & Paper Sizes](#capture-options--paper-sizes)
    - [Testing in the Web Workbench](#testing-in-the-web-workbench)
-5. [Keyboard Shortcuts & Quick Reference](#keyboard-shortcuts--quick-reference)
-6. [Common Errors & How to Fix Them](#common-errors--how-to-fix-them)
+6. [Keyboard Shortcuts & Quick Reference](#keyboard-shortcuts--quick-reference)
+7. [Common Errors & How to Fix Them](#common-errors--how-to-fix-them)
 
 ---
 
@@ -137,10 +143,134 @@ Supported document formats are `.pdf`, `.epub`, `.rmdoc`, and `.zip`.
 | :--- | :--- | :--- |
 | **Documents** | Browse, preview, upload, and organize files | `Upload`, `Create Folder`, download `.pdf` / `.rmdoc` |
 | **Integrations** | Connect external storage and feeds | Click **Add Integration** for WebDAV, FTP, Dropbox, ICS Calendar, or Webhook |
-| **Connect** | Pair a reMarkable tablet or desktop client | Copy the 8-character **One-Time Pairing Code** or click **Generate Code** |
+| **Connect** | Pair a reMarkable tablet or desktop client | Copy the 8-character **One-Time Pairing Code**, click **Generate Code**, or remove paired devices |
 | **Screen Share** | View a live canvas mirror of your tablet | Connect, rotate, and toggle fullscreen view |
 | **PDF Pusher** | Test and configure the web-to-PDF extension | Open **Popup** & **Connection Options** workbench |
 | **Admin** *(Admin only)* | Manage server user accounts | Click **Add User**, edit emails/passwords, or delete accounts |
+
+---
+
+## Connecting Your reMarkable Tablet (rM1, rM2, Paper Pro)
+
+Use this walkthrough to connect a **reMarkable 1**, **reMarkable 2**, or
+**reMarkable Paper Pro** tablet to your self-hosted **rmfakecloud** server.
+
+### Prerequisites & Safety Warning
+
+Before modifying your tablet, confirm you have:
+
+1. **Reachable Server URL:** Your **rmfakecloud** address (`http://` on a
+   trusted LAN or WireGuard/Tailscale VPN, or `https://` behind a reverse
+   proxy). If you use a self-signed or private CA certificate over `https://`,
+   you must install your root CA certificate on the tablet so TLS validation
+   succeeds.
+2. **Tablet SSH Credentials:** On your tablet, open **Settings → General →
+   Help → Copyrights and licenses** (on older firmware, **Settings → About →
+   Copyrights and licenses**) to find the tablet's IP address, `root`
+   username, and SSH password.
+3. **One-Time Pairing Code:** Sign in to the **rmfakecloud** web UI and open
+   **Connect** to generate an 8-character code (valid for `10` minutes).
+
+> **Important Safety Warning (Developer Mode & Factory Reset):**
+> On **reMarkable Paper Pro** and newer reMarkable OS firmware versions,
+> SSH access requires enabling **Developer Mode** first. Enabling Developer
+> Mode **factory-resets your tablet** and erases local notebooks. **Back up
+> all local notebooks and files before toggling Developer Mode.**
+
+### Step 1: Back Up & Enable SSH / Developer Mode
+
+1. Export or back up any unsynced notebooks via USB or the official app if
+   you have not already done so.
+2. If your tablet menu does not show an SSH password under **Copyrights and
+   licenses**, enable **Developer Mode** under **Settings → General →
+   Software** (follow the on-screen prompts and let the reset finish).
+3. Reconnect your tablet to Wi-Fi (or plug in via USB-C for `10.11.99.1`),
+   then note the IP address and `root` SSH password from **Settings →
+   General → Help → Copyrights and licenses**.
+
+### Step 2: Connect via SSH & Configure Hosts or Client
+
+1. Open a terminal on your computer and connect to the tablet:
+   ```bash
+   ssh root@<tablet-ip>
+   ```
+   Enter the `root` password shown on your tablet when prompted.
+2. On newer OS releases (OS `3.x+` and **reMarkable Paper Pro**), the root
+   filesystem is mounted read-only by default. Remount it read-write before
+   making changes:
+   ```bash
+   mount -o remount,rw /
+   ```
+3. Choose either the client installer or hosts/certificate configuration:
+   - **Option A — Standard `rmfakecloud` Client Installer:** Run the
+     `rmfakecloud` tablet client/proxy installer (`rmfakecloud-proxy` or
+     `installer.sh`) and enter your reachable server URL when prompted.
+   - **Option B — `/etc/hosts` & CA Certificate (Direct Reverse Proxy):**
+     Add entries in `/etc/hosts` pointing the five reMarkable cloud domains
+     to your server's IP address (or reverse proxy IP):
+     ```text
+     <SERVER_IP> hwr-production-dot-remarkable-production.appspot.com
+     <SERVER_IP> service-manager-production-dot-remarkable-production.appspot.com
+     <SERVER_IP> local.appspot.com
+     <SERVER_IP> my.remarkable.com
+     <SERVER_IP> ping.remarkable.com
+     ```
+     If your reverse proxy uses a private or self-signed CA over `https://`,
+     copy your root CA certificate (`rmfakecloud.crt`) onto the tablet and
+     update the trust store:
+     ```bash
+     cp rmfakecloud.crt /usr/local/share/ca-certificates/rmfakecloud.crt
+     update-ca-certificates
+     ```
+4. If you remounted `/` read-write, restore read-only mode, then restart the
+   tablet interface service (or reboot):
+   ```bash
+   mount -o remount,ro /
+   systemctl restart xochitl
+   ```
+
+### Step 3: Enter the One-Time Pairing Code & Verify Sync
+
+1. In the **rmfakecloud** web UI, open **Connect** and copy your 8-character
+   **One-Time Pairing Code** (click **Generate Code** if it expired).
+2. On your tablet, open **Settings → Account → Connect to reMarkable cloud**
+   (labeled **Pair** on some firmware versions).
+3. Enter the 8-character pairing code and confirm.
+4. **Verify your connection:**
+   - Reload or check **Paired Devices** on the **Connect** page in the web UI
+     and confirm your tablet appears with its pairing timestamp.
+   - Upload a test `.pdf` in **Documents** (or push an article using
+     **rmfakecloud PDF Pusher**) and run **Check for sync** on the tablet to
+     confirm the document downloads cleanly.
+
+### Step 4: Reverting Back to Official reMarkable Cloud
+
+To disconnect cleanly and return your tablet to the official reMarkable
+cloud:
+
+1. On the tablet, open **Settings → Account** and unpair / log out.
+2. Connect via SSH (`ssh root@<tablet-ip>`) and remount writable if needed:
+   ```bash
+   mount -o remount,rw /
+   ```
+3. Undo whichever setup method you used:
+   - If you installed an `rmfakecloud` client service/proxy, stop, disable,
+     and remove its systemd unit/binary according to the installer's
+     uninstall option.
+   - If you edited `/etc/hosts`, remove the `rmfakecloud` domain lines.
+   - If you added a custom CA certificate, remove it and refresh trusted
+     certificates:
+     ```bash
+     rm -f /usr/local/share/ca-certificates/rmfakecloud.crt
+     update-ca-certificates --fresh
+     ```
+4. Restore read-only mode and restart `xochitl`:
+   ```bash
+   mount -o remount,ro /
+   systemctl restart xochitl
+   ```
+5. Pair your tablet again under **Settings → Account** using a code from
+   `my.remarkable.com`.
 
 ---
 
@@ -287,3 +417,6 @@ handling:
 | `HTTP 429` — Too many requests | Rate limit reached on login, registration, or Basic auth | Wait for the `Retry-After` interval before retrying. |
 | Timeout (`10s` / `45s`) | Server unreachable, sleeping container, or firewall block | Verify **Base URL**, network/VPN connectivity, and server health (`/health`). |
 | Restricted tab (`chrome://` or Web Store) | Chrome blocks `chrome.debugger` on internal browser pages | Focus a normal `http://` or `https://` tab before clicking **Push PDF**. |
+| Tablet `Read-only file system` over SSH | Root filesystem on OS `3.x+` / Paper Pro is mounted `ro` | Run `mount -o remount,rw /` before editing `/etc/hosts` or certificates, then remount `ro`. |
+| Tablet pairing fails with TLS / `x509` error | Self-signed or private CA certificate not trusted by tablet | Copy your root CA `.crt` to `/usr/local/share/ca-certificates/`, run `update-ca-certificates`, and restart `xochitl`. |
+| Tablet pairing code rejected (`400`) | Code expired (`10 min` TTL) or already consumed | Click **Generate Code** on **Connect** and enter the new 8-character code within `10` minutes. |

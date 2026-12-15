@@ -11,6 +11,7 @@ import {
   validateServerBaseUrl,
 } from "./pipeline";
 import {
+  formatTagsInput,
   getDefaultSettings,
   loadSettings,
   normalizeBaseUrl,
@@ -49,6 +50,7 @@ export default function OptionsView() {
   const baseUrlId = useId();
   const uploadPathId = useId();
   const defaultFolderId = useId();
+  const defaultTagsId = useId();
   const authTokenId = useId();
   const authHeaderNameId = useId();
   const basicUserId = useId();
@@ -110,6 +112,7 @@ export default function OptionsView() {
       baseUrl: normalizeBaseUrl(draft.baseUrl),
       uploadPath: normalizeUploadPath(draft.uploadPath),
       defaultFolder: normalizeFolderPath(draft.defaultFolder),
+      defaultTags: formatTagsInput(draft.defaultTags),
       authHeaderName: sanitizeHeaderName(draft.authHeaderName),
       authToken: token,
     };
@@ -261,24 +264,44 @@ export default function OptionsView() {
           </div>
         </div>
 
-        <div className={styles.fieldGroup}>
-          <label htmlFor={defaultFolderId} className={styles.label}>
-            Default target folder
-          </label>
-          <Form.Control
-            id={defaultFolderId}
-            type="text"
-            value={draft.defaultFolder}
-            onChange={(e) =>
-              setDraft((prev) => ({ ...prev, defaultFolder: e.target.value }))
-            }
-            placeholder="/Web Articles"
-          />
-          <p className={styles.helperText}>
-            Sent as multipart <code>folder</code>, <code>parent</code>, and{" "}
-            <code>X-RMFC-Folder</code> header.
-            {draft.lastUsedFolder ? ` Last used: ${draft.lastUsedFolder}.` : ""}
-          </p>
+        <div className={styles.twoColInputs}>
+          <div className={styles.fieldGroup}>
+            <label htmlFor={defaultFolderId} className={styles.label}>
+              Default target folder
+            </label>
+            <Form.Control
+              id={defaultFolderId}
+              type="text"
+              value={draft.defaultFolder}
+              onChange={(e) =>
+                setDraft((prev) => ({ ...prev, defaultFolder: e.target.value }))
+              }
+              placeholder="/Web Articles"
+            />
+            <p className={styles.helperText}>
+              Sent as multipart <code>folder</code>, <code>parent</code>, and{" "}
+              <code>X-RMFC-Folder</code>.
+              {draft.lastUsedFolder ? ` Last used: ${draft.lastUsedFolder}.` : ""}
+            </p>
+          </div>
+
+          <div className={styles.fieldGroup}>
+            <label htmlFor={defaultTagsId} className={styles.label}>
+              Default tags
+            </label>
+            <Form.Control
+              id={defaultTagsId}
+              type="text"
+              value={draft.defaultTags}
+              onChange={(e) =>
+                setDraft((prev) => ({ ...prev, defaultTags: e.target.value }))
+              }
+              placeholder="Web Capture, Reading"
+            />
+            <p className={styles.helperText}>
+              Optional comma-separated tags sent in <code>X-RMFC-Tags</code>.
+            </p>
+          </div>
         </div>
 
         <div className={styles.fieldGroup}>
