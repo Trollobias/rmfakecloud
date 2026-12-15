@@ -1,9 +1,9 @@
 FROM node:22-alpine AS builder
 WORKDIR /app
 
-COPY package.json bun.lock* ./
+COPY package.json package-lock.json* bun.lock* ./
 COPY ui/package.json ./ui/
-RUN npm install --workspaces --ignore-scripts
+RUN npm install --ignore-scripts
 
 COPY . .
 RUN npm --workspace=ui run build
@@ -29,4 +29,4 @@ VOLUME ["/data"]
 USER appuser
 EXPOSE 3000
 
-CMD ["npx", "--no-install", "tsx", "server.ts"]
+CMD ["./node_modules/.bin/tsx", "server.ts"]
