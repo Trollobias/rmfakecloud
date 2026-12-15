@@ -8,7 +8,7 @@ import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import { createApp, resolveDefaultDataDir } from "../server";
 import { writeAtomicFile, writeAtomicJson } from "../server/storage";
-import { buildZipBuffer } from "../server/zip";
+import { buildZipBuffer, readZipEntries } from "../server/zip";
 import { coerceSettings } from "../ui/src/extension/storage";
 import {
   createSamplePdfBytes,
@@ -996,3 +996,270 @@ test("upstream ddvk/rmfakecloud relative DATADIR, .userprofile YAML, v1 [UUID].z
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("folder-preserving uploads (merge/rename/empty dirs/traversal guards) and bulk export (native & PDF)", async () => {
+  const tmpRoot = makeTempDir("rmfc-bulk-");
+  try {
+    const dataDir = path.join(tmpRoot, "data");
+    await withServer(
+      {
+        jwtSecret: TEST_SECRET,
+        openRegistration: true,
+        seedEnvAdmin: { user: "admin", pass: "AdminPass!1234" },
+        dataDir,
+      },
+      async (baseUrl) => {
+        const loginRes = await fetch(`${baseUrl}/ui/api/login`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: "admin", password: "AdminPass!1234" }),
+        });
+        const adminToken = await loginRes.text();
+
+        const regBob = await fetch(`${baseUrl}/ui/api/register`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            username: "bobbulk",
+            email: "bobbulk@example.com",
+            password: "VeryStrongBobPassword!2026",
+          }),
+        });
+        assert.equal(regBob.status, 201);
+        const bobToken = ((await regBob.json()) as { token: string }).token;
+
+        const pdfAlpha = makeValidPdf("Alpha Report");
+        const pdfBeta = makeValidPdf("Beta Spec");
+        const pdfEmbedded = makeValidPdf("Annotated Deck");
+        const epubBytes = buildZipBuffer([
+          { name: "mimetype", data: Buffer.from("application/epub+zip") },
+          { name: "META-INF/container.xml", data: Buffer.from("<container/>") },
+        ]);
+        const pdfBackedRmdoc = buildZipBuffer([
+          { name: "doc.content", data: Buffer.from(JSON.stringify({ fileType: "pdf" })) },
+          { name: "doc.pdf", data: pdfEmbedded },
+          { name: "page1.rm", data: Buffer.from("reMarkable .lines file\0v6") },
+        ]);
+        const strokeOnlyRmdoc = buildZipBuffer([
+          { name: "sketch.content", data: Buffer.from(JSON.stringify({ fileType: "notebook" })) },
+          { name: "page1.rm", data: Buffer.from("reMarkable .lines file\0v6") },
+        ]);
+
+        // 1. Upload a nested folder with subfolders, mixed formats, and an empty subfolder
+        const form1 = new FormData();
+        form1.append("parentId", "root");
+        form1.append("conflictStrategy", "merge");
+        form1.append("fileConflictStrategy", "rename");
+        form1.append(
+          "paths",
+          JSON.stringify([
+            "Projects/Specs/Alpha.pdf",
+            "Projects/Books/Guide.epub",
+            "Projects/Notes/Annotated.rmdoc",
+            "Projects/Notes/Sketch.rmdoc",
+          ])
+        );
+        form1.append("emptyDirs", JSON.stringify(["Projects/Archive/EmptySub"]));
+        form1.append("file", new Blob([new Uint8Array(pdfAlpha)], { type: "application/pdf" }), "Alpha.pdf");
+        form1.append("file", new Blob([new Uint8Array(epubBytes)], { type: "application/epub+zip" }), "Guide.epub");
+        form1.append("file", new Blob([new Uint8Array(pdfBackedRmdoc)], { type: "application/zip" }), "Annotated.rmdoc");
+        form1.append("file", new Blob([new Uint8Array(strokeOnlyRmdoc)], { type: "application/zip" }), "Sketch.rmdoc");
+
+        const up1 = await fetch(`${baseUrl}/ui/api/documents/upload-folder`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${adminToken}` },
+          body: form1,
+        });
+        assert.equal(up1.status, 201);
+        const up1Body = (await up1.json()) as {
+          createdFolders: Array<{ id: string; name: string }>;
+          createdFiles: Array<{ id: string; name: string }>;
+        };
+        assert.equal(up1Body.createdFiles.length, 4);
+        assert.ok(up1Body.createdFolders.some((f) => f.name === "Projects"));
+        assert.ok(up1Body.createdFolders.some((f) => f.name === "EmptySub"));
+
+        const projectsFolder = up1Body.createdFolders.find((f) => f.name === "Projects")!;
+        const alphaDoc = up1Body.createdFiles.find((f) => f.name === "Alpha")!;
+        const guideDoc = up1Body.createdFiles.find((f) => f.name === "Guide")!;
+
+        // 2. Path traversal, backslash, control-char, and depth > 20 are rejected atomically
+        for (const badPath of [
+          "../Escape/Alpha.pdf",
+          "Projects\\Backslash\\Alpha.pdf",
+          "Projects/Bad\x01Name/Alpha.pdf",
+          `${Array.from({ length: 22 }, (_, i) => `d${i}`).join("/")}/Deep.pdf`,
+        ]) {
+          const badPreflight = await fetch(`${baseUrl}/ui/api/documents/upload/preflight`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${adminToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ parentId: "root", folderPaths: [], filePaths: [badPath] }),
+          });
+          assert.equal(badPreflight.status, 400, `Expected 400 for unsafe path: ${badPath}`);
+        }
+
+        // 3. Preflight detects folder & file conflict; Merge preserves existing Alpha as Alpha (1)
+        const preflightRes = await fetch(`${baseUrl}/ui/api/documents/upload/preflight`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            parentId: "root",
+            folderPaths: ["Projects", "Projects/Specs"],
+            filePaths: ["Projects/Specs/Alpha.pdf"],
+          }),
+        });
+        assert.equal(preflightRes.status, 200);
+        const preflight = (await preflightRes.json()) as {
+          hasConflicts: boolean;
+          conflictingFolders: Array<{ path: string; suggestedName: string }>;
+          conflictingFiles: Array<{ path: string; suggestedName: string }>;
+        };
+        assert.equal(preflight.hasConflicts, true);
+        assert.equal(preflight.conflictingFolders[0].suggestedName, "Projects (1)");
+        assert.equal(preflight.conflictingFiles[0].suggestedName, "Alpha (1)");
+
+        const mergeForm = new FormData();
+        mergeForm.append("parentId", "root");
+        mergeForm.append("conflictStrategy", "merge");
+        mergeForm.append("fileConflictStrategy", "rename");
+        mergeForm.append("paths", JSON.stringify(["Projects/Specs/Alpha.pdf"]));
+        mergeForm.append("file", new Blob([new Uint8Array(pdfBeta)], { type: "application/pdf" }), "Alpha.pdf");
+        const mergeRes = await fetch(`${baseUrl}/ui/api/documents/upload-folder`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${adminToken}` },
+          body: mergeForm,
+        });
+        assert.equal(mergeRes.status, 201);
+        const mergeBody = (await mergeRes.json()) as {
+          createdFiles: Array<{ id: string; name: string }>;
+        };
+        assert.equal(mergeBody.createdFiles[0].name, "Alpha (1)");
+
+        // 4. Rename strategy creates "Projects (1)" leaving original untouched
+        const renameForm = new FormData();
+        renameForm.append("parentId", "root");
+        renameForm.append("conflictStrategy", "rename");
+        renameForm.append("paths", JSON.stringify(["Projects/Specs/Beta.pdf"]));
+        renameForm.append("file", new Blob([new Uint8Array(pdfBeta)], { type: "application/pdf" }), "Beta.pdf");
+        const renameRes = await fetch(`${baseUrl}/ui/api/documents/upload-folder`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${adminToken}` },
+          body: renameForm,
+        });
+        assert.equal(renameRes.status, 201);
+        const renameBody = (await renameRes.json()) as {
+          createdFolders: Array<{ id: string; name: string }>;
+        };
+        assert.ok(renameBody.createdFolders.some((f) => f.name === "Projects (1)"));
+
+        // 5. Single standalone PDF downloads directly (not zipped)
+        const singlePdfRes = await fetch(`${baseUrl}/ui/api/documents/download`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ ids: [alphaDoc.id], mode: "native" }),
+        });
+        assert.equal(singlePdfRes.status, 200);
+        assert.match(singlePdfRes.headers.get("content-type") || "", /application\/pdf/);
+        assert.equal(Buffer.from(await singlePdfRes.arrayBuffer()).compare(pdfAlpha), 0);
+
+        // 6. Single standalone EPUB in PDF mode returns 422 JSON explaining why
+        const singleEpubPdfRes = await fetch(`${baseUrl}/ui/api/documents/download`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ ids: [guideDoc.id], mode: "pdf" }),
+        });
+        assert.equal(singleEpubPdfRes.status, 422);
+        const epubErr = (await singleEpubPdfRes.json()) as { unsupported: unknown[] };
+        assert.equal(epubErr.unsupported.length, 1);
+
+        // 7. Folder bulk download in "native" mode produces ZIP preserving full relative tree & empty subfolder
+        const nativeZipRes = await fetch(`${baseUrl}/ui/api/documents/download`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ ids: [projectsFolder.id], mode: "native" }),
+        });
+        assert.equal(nativeZipRes.status, 200);
+        assert.match(nativeZipRes.headers.get("content-type") || "", /application\/zip/);
+        const nativeEntries = readZipEntries(Buffer.from(await nativeZipRes.arrayBuffer()), {
+          includeDirectories: true,
+        });
+        assert.ok(nativeEntries.has("Projects/Specs/Alpha.pdf"));
+        assert.ok(nativeEntries.has("Projects/Specs/Alpha (1).pdf"));
+        assert.ok(nativeEntries.has("Projects/Books/Guide.epub"));
+        assert.ok(nativeEntries.has("Projects/Notes/Annotated.rmdoc"));
+        assert.ok(nativeEntries.has("Projects/Notes/Sketch.rmdoc"));
+        assert.ok(nativeEntries.has("Projects/Archive/EmptySub/"));
+
+        // 8. Folder bulk download in "pdf" mode extracts PDF from PDF-backed .rmdoc, skips EPUB/stroke-only, and attaches _export_notes.txt + warnings header
+        const pdfZipRes = await fetch(`${baseUrl}/ui/api/documents/download`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ ids: [projectsFolder.id], mode: "pdf" }),
+        });
+        assert.equal(pdfZipRes.status, 200);
+        const rawWarnHeader = pdfZipRes.headers.get("x-rmfc-export-warnings") || "";
+        assert.ok(rawWarnHeader.length > 0);
+        const warnPayload = JSON.parse(decodeURIComponent(rawWarnHeader)) as {
+          warnings: string[];
+          unsupported: Array<{ name: string }>;
+        };
+        assert.equal(warnPayload.unsupported.length, 2);
+        assert.ok(warnPayload.warnings.length >= 1);
+
+        const pdfEntries = readZipEntries(Buffer.from(await pdfZipRes.arrayBuffer()));
+        assert.ok(pdfEntries.has("Projects/Specs/Alpha.pdf"));
+        assert.ok(pdfEntries.has("Projects/Notes/Annotated.pdf"));
+        assert.equal(pdfEntries.get("Projects/Notes/Annotated.pdf")!.compare(pdfEmbedded), 0);
+        assert.equal(pdfEntries.has("Projects/Books/Guide.pdf"), false);
+        assert.equal(pdfEntries.has("Projects/Notes/Sketch.pdf"), false);
+        assert.ok(pdfEntries.has("_export_notes.txt"));
+
+        // 9. Cross-user isolation: Bob cannot preflight, download, or upload into Admin's folders
+        const bobDl = await fetch(`${baseUrl}/ui/api/documents/download`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${bobToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ ids: [projectsFolder.id], mode: "native" }),
+        });
+        assert.equal(bobDl.status, 404);
+
+        const bobPreflight = await fetch(`${baseUrl}/ui/api/documents/upload/preflight`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${bobToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            parentId: projectsFolder.id,
+            folderPaths: ["Evil"],
+            filePaths: [],
+          }),
+        });
+        assert.equal(bobPreflight.status, 404);
+      }
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+

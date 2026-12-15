@@ -301,6 +301,166 @@ class ApiServices {
     });
   }
 
+  async preflightExport(ids, mode = "native") {
+    const r = await fetch(`${constants.ROOT_URL}/documents/export/preflight`, {
+      method: "POST",
+      credentials: "include",
+      headers: this.header(),
+      body: JSON.stringify({ ids, mode }),
+    });
+    await handleError(r);
+    return r.json();
+  }
+
+  async downloadBulk(ids, mode = "native") {
+    const r = await fetch(`${constants.ROOT_URL}/documents/download`, {
+      method: "POST",
+      credentials: "include",
+      headers: this.header(),
+      body: JSON.stringify({ ids, mode }),
+    });
+    if (!r.ok) {
+      if (r.status === 401) {
+        notifyUnauthorized();
+        throw new Error("Authentication required");
+      }
+      const contentType = r.headers.get("Content-Type") || "";
+      if (contentType.includes("application/json")) {
+        const body = await r.json().catch(() => ({}));
+        const err = new Error(body.error || r.statusText || "Export failed");
+        err.status = r.status;
+        err.unsupported = body.unsupported || [];
+        throw err;
+      }
+      throw new Error(`Export failed (${r.status})`);
+    }
+
+    const blob = await r.blob();
+    let filename = r.headers.get("X-RMFC-Export-Filename") || "";
+    if (!filename) {
+      const disp = r.headers.get("Content-Disposition") || "";
+      const utf8Match = disp.match(/filename\*=UTF-8''([^;]+)/i);
+      const asciiMatch = disp.match(/filename="([^"]+)"/i);
+      if (utf8Match && utf8Match[1]) {
+        try {
+          filename = decodeURIComponent(utf8Match[1]);
+        } catch {
+          filename = utf8Match[1];
+        }
+      } else if (asciiMatch && asciiMatch[1]) {
+        filename = asciiMatch[1];
+      }
+    }
+
+    let report = { warnings: [], unsupported: [] };
+    const rawWarnings = r.headers.get("X-RMFC-Export-Warnings");
+    if (rawWarnings) {
+      try {
+        const parsed = JSON.parse(decodeURIComponent(rawWarnings));
+        report = {
+          warnings: Array.isArray(parsed.warnings) ? parsed.warnings : [],
+          unsupported: Array.isArray(parsed.unsupported) ? parsed.unsupported : [],
+        };
+      } catch {
+        // ignore malformed header
+      }
+    }
+
+    return {
+      blob,
+      filename: filename || "rmfakecloud-export.zip",
+      warnings: report.warnings,
+      unsupported: report.unsupported,
+    };
+  }
+
+  async preflightFolderUpload(parentId, folderPaths = [], filePaths = []) {
+    const r = await fetch(`${constants.ROOT_URL}/documents/upload/preflight`, {
+      method: "POST",
+      credentials: "include",
+      headers: this.header(),
+      body: JSON.stringify({ parentId, folderPaths, filePaths }),
+    });
+    await handleError(r);
+    return r.json();
+  }
+
+  uploadFolderBatch(
+    {
+      parentId,
+      files = [],
+      paths = [],
+      emptyDirs = [],
+      conflictStrategy = "merge",
+      fileConflictStrategy = "rename",
+      tags = [],
+    },
+    onProgress
+  ) {
+    const formData = new FormData();
+    formData.append("parentId", parentId || "root");
+    formData.append("conflictStrategy", conflictStrategy);
+    formData.append("fileConflictStrategy", fileConflictStrategy);
+    formData.append("paths", JSON.stringify(paths));
+    formData.append("emptyDirs", JSON.stringify(emptyDirs));
+    if (Array.isArray(tags) && tags.length > 0) {
+      formData.append("tags", JSON.stringify(tags));
+    }
+    files.forEach((f) => {
+      const sub = f.name.split(".");
+      const ext = sub.length > 1 ? sub[sub.length - 1].toLowerCase() : "";
+      const normalizedName = ext ? `${sub.slice(0, -1).join(".")}.${ext}` : f.name;
+      const newFile = new File([f], normalizedName, { type: f.type });
+      formData.append("file", newFile);
+    });
+
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `${constants.ROOT_URL}/documents/upload-folder`, true);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader("X-Requested-With", "XMLHttpRequest");
+      if (inMemoryToken) {
+        xhr.setRequestHeader("Authorization", `Bearer ${inMemoryToken}`);
+      }
+      if (typeof onProgress === "function") {
+        xhr.upload.onprogress = (evt) => {
+          if (evt.lengthComputable && evt.total > 0) {
+            onProgress(Math.min(100, Math.round((evt.loaded / evt.total) * 100)));
+          }
+        };
+      }
+      xhr.onload = () => {
+        if (xhr.status === 401) {
+          notifyUnauthorized();
+          reject(new Error("Authentication required"));
+          return;
+        }
+        let parsed = null;
+        try {
+          parsed = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+        } catch {
+          parsed = null;
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(parsed || { createdFolders: [], createdFiles: [], skippedFiles: [] });
+          return;
+        }
+        const err = new Error(
+          parsed?.error || xhr.statusText || `Upload failed (${xhr.status})`
+        );
+        err.status = xhr.status;
+        reject(err);
+      };
+      xhr.onerror = () => {
+        reject(new Error("Network error while uploading folder."));
+      };
+      xhr.onabort = () => {
+        reject(new Error("Folder upload was canceled."));
+      };
+      xhr.send(formData);
+    });
+  }
+
   createFolder(data) {
     return fetch(`${constants.ROOT_URL}/folders`, {
       method: "POST",

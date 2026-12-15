@@ -738,3 +738,117 @@ test("pairing codes are single-use, security headers are applied, and malformed 
     }
   );
 });
+
+test("tablet pairing handshake exchanges device token for user token, enables discovery/sync, and revokes on unpair", async () => {
+  await withServer(
+    {
+      jwtSecret: "test-secret-key-with-more-than-32-chars!!",
+      seedEnvAdmin: { user: "admin", pass: "AdminPass!1234" },
+    },
+    async (baseUrl) => {
+      const loginRes = await fetch(`${baseUrl}/ui/api/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "admin", password: "AdminPass!1234" }),
+      });
+      const adminToken = await loginRes.text();
+
+      // 1. Generate 8-char code and submit formatted (uppercase + hyphen) via text/plain
+      const codeRes = await fetch(`${baseUrl}/ui/api/newcode`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      const code = (await codeRes.json()) as string;
+      const formattedCode = `${code.slice(0, 4).toUpperCase()}-${code.slice(4).toUpperCase()}`;
+
+      const devRes = await fetch(`${baseUrl}/token/json/2/device/new`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: JSON.stringify({
+          code: formattedCode,
+          deviceDesc: "reMarkable Paper Pro",
+          deviceID: "rm-pair-test-01",
+        }),
+      });
+      assert.equal(devRes.status, 200);
+      const deviceJwt = await devRes.text();
+      assert.equal(deviceJwt.split(".").length, 3);
+
+      // 2. Raw device token must be blocked from accessing UI or sync endpoints directly
+      const rawUiBlocked = await fetch(`${baseUrl}/ui/api/documents`, {
+        headers: { Authorization: `Bearer ${deviceJwt}` },
+      });
+      assert.equal(rawUiBlocked.status, 401);
+
+      const rawSyncBlocked = await fetch(`${baseUrl}/sync/v3/root`, {
+        headers: { Authorization: `Bearer ${deviceJwt}` },
+      });
+      assert.equal(rawSyncBlocked.status, 401);
+
+      // 3. Exchange device token for user token via /token/json/2/user/new
+      const userTokRes = await fetch(`${baseUrl}/token/json/2/user/new`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${deviceJwt}` },
+      });
+      assert.equal(userTokRes.status, 200);
+      const tabletUserJwt = await userTokRes.text();
+      assert.equal(tabletUserJwt.split(".").length, 3);
+
+      // 4. Discovery & service host endpoints work for xochitl / rmapi
+      const discoveryRes = await fetch(`${baseUrl}/discovery/v1/endpoints`);
+      assert.equal(discoveryRes.status, 200);
+      const discovery = (await discoveryRes.json()) as {
+        DocumentStorage: string;
+        Webapp: string;
+      };
+      assert.ok(discovery.DocumentStorage);
+      assert.ok(discovery.Webapp);
+
+      const serviceRes = await fetch(`${baseUrl}/service/json/1/document-storage`);
+      assert.equal(serviceRes.status, 200);
+      const serviceBody = (await serviceRes.json()) as { Status: string; Host: string };
+      assert.equal(serviceBody.Status, "OK");
+      assert.ok(serviceBody.Host);
+
+      // 5. Tablet user token reads Sync v3/v4 root, root hash blob, and document-storage docs
+      const syncRootRes = await fetch(`${baseUrl}/sync/v3/root`, {
+        headers: { Authorization: `Bearer ${tabletUserJwt}` },
+      });
+      assert.equal(syncRootRes.status, 200);
+      const syncRoot = (await syncRootRes.json()) as { hash: string; schemaVersion: number };
+      assert.match(syncRoot.hash, /^[a-f0-9]{64}$/);
+      assert.equal(syncRoot.schemaVersion, 4);
+
+      const rootBlobRes = await fetch(`${baseUrl}/sync/v4/files/${syncRoot.hash}`, {
+        headers: { Authorization: `Bearer ${tabletUserJwt}` },
+      });
+      assert.equal(rootBlobRes.status, 200);
+      const rootIndexText = await rootBlobRes.text();
+      assert.ok(rootIndexText.startsWith("3\n"));
+
+      const docsRes = await fetch(`${baseUrl}/document-storage/json/2/docs`, {
+        headers: { Authorization: `Bearer ${tabletUserJwt}` },
+      });
+      assert.equal(docsRes.status, 200);
+      assert.ok(Array.isArray(await docsRes.json()));
+
+      // 6. Removing paired device revokes existing tablet user token and refresh requests
+      const delDevRes = await fetch(`${baseUrl}/ui/api/devices/rm-pair-test-01`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(delDevRes.status, 200);
+
+      const revokedSyncRes = await fetch(`${baseUrl}/sync/v3/root`, {
+        headers: { Authorization: `Bearer ${tabletUserJwt}` },
+      });
+      assert.equal(revokedSyncRes.status, 401);
+
+      const revokedRefreshRes = await fetch(`${baseUrl}/token/json/2/user/refresh`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${deviceJwt}` },
+      });
+      assert.equal(revokedRefreshRes.status, 401);
+    }
+  );
+});
+

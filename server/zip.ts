@@ -24,7 +24,10 @@ export function crc32(buf: Buffer): number {
  * Reads entries from a PKZIP archive buffer (supports Store method 0 and Deflate
  * method 8). Throws on truncated or corrupt archive headers so callers fail safe.
  */
-export function readZipEntries(zipBuffer: Buffer): Map<string, Buffer> {
+export function readZipEntries(
+  zipBuffer: Buffer,
+  options?: { includeDirectories?: boolean }
+): Map<string, Buffer> {
   if (!Buffer.isBuffer(zipBuffer) || zipBuffer.length < 22) {
     throw new Error("ZIP archive is too small or invalid");
   }
@@ -76,7 +79,12 @@ export function readZipEntries(zipBuffer: Buffer): Map<string, Buffer> {
     const name = zipBuffer.subarray(cursor + 46, cursor + 46 + nameLen).toString("utf8");
     cursor += 46 + nameLen + extraLen + commentLen;
 
-    if (name.endsWith("/")) continue;
+    if (name.endsWith("/")) {
+      if (options?.includeDirectories) {
+        entries.set(name, Buffer.alloc(0));
+      }
+      continue;
+    }
 
     if (localHeaderOffset + 30 > zipBuffer.length) {
       throw new Error(`ZIP local header out of bounds for ${name}`);

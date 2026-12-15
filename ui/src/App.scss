@@ -347,6 +347,25 @@ textarea {
   border-radius: 8px;
 }
 
+.btn-outline-primary {
+  --bs-btn-bg: transparent;
+  --bs-btn-color: var(--rm-accent);
+  --bs-btn-border-color: var(--rm-accent);
+  --bs-btn-hover-bg: var(--rm-selected);
+  --bs-btn-hover-color: var(--rm-accent);
+  --bs-btn-hover-border-color: var(--rm-accent);
+  --bs-btn-active-bg: var(--rm-selected);
+  --bs-btn-active-color: var(--rm-accent);
+  --bs-btn-active-border-color: var(--rm-accent);
+  --bs-btn-disabled-bg: var(--rm-surface-alt);
+  --bs-btn-disabled-border-color: var(--rm-border-subtle);
+  --bs-btn-disabled-color: var(--rm-text-muted);
+  min-height: 44px;
+  padding: 8px 16px;
+  font-weight: 600;
+  border-radius: 8px;
+}
+
 .btn-outline-secondary,
 .btn-secondary {
   --bs-btn-bg: var(--rm-surface);

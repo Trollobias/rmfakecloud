@@ -3,20 +3,26 @@ import { Button, Form, Modal } from "react-bootstrap";
 import {
   BsArrowCounterclockwise,
   BsArrowLeft,
+  BsCheckCircle,
   BsCloudUpload,
+  BsDownload,
   BsExclamationCircle,
+  BsExclamationTriangle,
   BsFolder2Open,
   BsFolderPlus,
+  BsFolderSymlink,
   BsGrid,
   BsListUl,
   BsTag,
   BsTrash,
+  BsX,
 } from "react-icons/bs";
 import { toast } from "react-toastify";
 
 import apiservice from "../../services/api.service";
 import Upload from "./Upload";
 import FileList from "./FileList";
+import DownloadModal from "./DownloadModal";
 import NameTag from "../../components/NameTag";
 import ConfirmModal from "../../components/ConfirmModal";
 import styles from "./Documents.module.scss";
@@ -35,6 +41,7 @@ export default function Folder({
   const [folderError, setFolderError] = useState("");
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [showDownloadModal, setShowDownloadModal] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -43,15 +50,20 @@ export default function Folder({
   const [tagDraft, setTagDraft] = useState("");
   const [savingTags, setSavingTags] = useState(false);
   const [tagError, setTagError] = useState("");
+  const [statusNotice, setStatusNotice] = useState(null);
+  const [isWorkspaceDragging, setIsWorkspaceDragging] = useState(false);
 
   const dropzoneRef = useRef(null);
   const debounceRef = useRef(null);
+  const dragDepthRef = useRef(0);
   const folder = selection;
   const isTrash = folder?.id === "trash";
   const items = folder?.children || [];
 
   useEffect(() => {
     setSelectedIds([]);
+    setIsWorkspaceDragging(false);
+    dragDepthRef.current = 0;
   }, [folder?.id]);
 
   useEffect(() => {
@@ -251,10 +263,67 @@ export default function Folder({
     }
   };
 
+  const handleWorkspaceDragEnter = (e) => {
+    if (isTrash) return;
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsWorkspaceDragging(true);
+  };
+
+  const handleWorkspaceDragOver = (e) => {
+    if (isTrash) return;
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+
+  const handleWorkspaceDragLeave = (e) => {
+    if (isTrash) return;
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsWorkspaceDragging(false);
+    }
+  };
+
+  const handleWorkspaceDrop = (e) => {
+    if (isTrash) return;
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsWorkspaceDragging(false);
+    dropzoneRef.current?.handleDrop(e.dataTransfer);
+  };
+
+  const handleDownloadComplete = (summary) => {
+    setShowDownloadModal(false);
+    const skippedCount = summary?.unsupported?.length || 0;
+    const warningCount = summary?.warnings?.length || 0;
+    if (skippedCount > 0) {
+      const msg = `Downloaded ${summary.filename} (${skippedCount} ${
+        skippedCount === 1 ? "item" : "items"
+      } could not be converted to PDF; see _export_notes.txt).`;
+      setStatusNotice({ type: "warning", message: msg });
+      toast.warning(msg);
+    } else if (warningCount > 0) {
+      const msg = `Downloaded ${summary.filename}. ${summary.warnings[0]}`;
+      setStatusNotice({ type: "warning", message: msg });
+      toast.info(msg);
+    } else {
+      const msg = `Downloaded ${summary.filename}.`;
+      setStatusNotice({ type: "success", message: msg });
+      toast.success(msg);
+    }
+  };
+
   if (!folder) {
     return null;
   }
 
+  const downloadLabel =
+    selectedCount === 1 ? "Download 1 item" : `Download ${selectedCount} items`;
   const deleteLabel =
     selectedCount > 0
       ? `Delete ${selectedCount} ${selectedCount === 1 ? "item" : "items"}`
@@ -300,7 +369,16 @@ export default function Folder({
                 className="d-inline-flex align-items-center gap-2"
               >
                 <BsCloudUpload aria-hidden="true" />
-                <span>Upload</span>
+                <span>Upload Files</span>
+              </Button>
+
+              <Button
+                variant="outline-secondary"
+                onClick={() => dropzoneRef.current?.openFolderPicker()}
+                className="d-inline-flex align-items-center gap-2"
+              >
+                <BsFolderSymlink aria-hidden="true" />
+                <span>Upload Folder</span>
               </Button>
 
               <Button
@@ -309,7 +387,7 @@ export default function Folder({
                 className="d-inline-flex align-items-center gap-2"
               >
                 <BsFolderPlus aria-hidden="true" />
-                <span>Create Folder</span>
+                <span>New Folder</span>
               </Button>
             </>
           ) : (
@@ -332,16 +410,41 @@ export default function Folder({
         </div>
 
         <div className={styles.toolbarGroup}>
-          <Button
-            variant={selectedCount > 0 ? "outline-danger" : "outline-secondary"}
-            onClick={() => setShowDeleteModal(true)}
-            disabled={selectedCount === 0}
-            aria-describedby={selectedCount === 0 ? "delete-disabled-hint" : undefined}
-            className="d-inline-flex align-items-center gap-2"
-          >
-            <BsTrash aria-hidden="true" />
-            <span className="tabular-nums">{deleteLabel}</span>
-          </Button>
+          {!isTrash && selectedCount > 0 && (
+            <>
+              <Button
+                variant="outline-primary"
+                onClick={() => setShowDownloadModal(true)}
+                className="d-inline-flex align-items-center gap-2"
+              >
+                <BsDownload aria-hidden="true" />
+                <span className="tabular-nums">{downloadLabel}</span>
+              </Button>
+
+              <span className={styles.toolbarDivider} aria-hidden="true" />
+
+              <Button
+                variant="outline-danger"
+                onClick={() => setShowDeleteModal(true)}
+                className="d-inline-flex align-items-center gap-2"
+              >
+                <BsTrash aria-hidden="true" />
+                <span className="tabular-nums">{deleteLabel}</span>
+              </Button>
+            </>
+          )}
+
+          {isTrash && (
+            <Button
+              variant={selectedCount > 0 ? "outline-danger" : "outline-secondary"}
+              onClick={() => setShowDeleteModal(true)}
+              disabled={selectedCount === 0}
+              className="d-inline-flex align-items-center gap-2"
+            >
+              <BsTrash aria-hidden="true" />
+              <span className="tabular-nums">{deleteLabel}</span>
+            </Button>
+          )}
 
           <div
             className={styles.segmentedGroup}
@@ -372,6 +475,53 @@ export default function Folder({
         </div>
       </div>
 
+      {statusNotice && (
+        <div
+          className={`rm-status-banner justify-content-between align-items-center ${
+            statusNotice.type === "error"
+              ? "is-error"
+              : statusNotice.type === "warning"
+                ? "is-warning"
+                : "is-success"
+          }`}
+          role={statusNotice.type === "error" ? "alert" : "status"}
+        >
+          <div className="d-flex align-items-start gap-2">
+            {statusNotice.type === "error" ? (
+              <BsExclamationCircle
+                size={18}
+                aria-hidden="true"
+                className="mt-1 flex-shrink-0"
+                style={{ color: "var(--rm-danger)" }}
+              />
+            ) : statusNotice.type === "warning" ? (
+              <BsExclamationTriangle
+                size={18}
+                aria-hidden="true"
+                className="mt-1 flex-shrink-0"
+                style={{ color: "var(--rm-warning)" }}
+              />
+            ) : (
+              <BsCheckCircle
+                size={18}
+                aria-hidden="true"
+                className="mt-1 flex-shrink-0"
+                style={{ color: "var(--rm-success)" }}
+              />
+            )}
+            <span>{statusNotice.message}</span>
+          </div>
+          <button
+            type="button"
+            className="rm-icon-btn"
+            onClick={() => setStatusNotice(null)}
+            aria-label="Dismiss notification"
+          >
+            <BsX size={18} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
       {activeTag && (
         <div className="rm-inline-note d-flex align-items-center justify-content-between gap-2 flex-wrap">
           <span>
@@ -385,34 +535,61 @@ export default function Folder({
         </div>
       )}
 
-      {selectedCount === 0 && items.length > 0 && (
-        <div id="delete-disabled-hint" className="rm-inline-note">
-          {isTrash
-            ? "Trash view — select items to restore or permanently delete."
-            : "Select items in the list to enable Delete."}
+      {isTrash && selectedCount === 0 && items.length > 0 && (
+        <div className="rm-inline-note">
+          Trash view — select items to restore or permanently delete.
         </div>
       )}
 
-      {!isTrash && (
-        <Upload
-          ref={dropzoneRef}
-          filesUploaded={() => {
-            setSelectedIds([]);
-            onUpdate();
-          }}
-          uploadFolder={selection.id}
-        />
-      )}
+      <div
+        className={`${styles.dropWorkspace} ${
+          isWorkspaceDragging ? styles.dropWorkspaceActive : ""
+        }`}
+        onDragEnter={handleWorkspaceDragEnter}
+        onDragOver={handleWorkspaceDragOver}
+        onDragLeave={handleWorkspaceDragLeave}
+        onDrop={handleWorkspaceDrop}
+      >
+        {isWorkspaceDragging && !isTrash && (
+          <div className={styles.dropOverlay} aria-hidden="true">
+            <BsCloudUpload size={28} />
+            <span className="fw-semibold">
+              Release to upload files or folders into{" "}
+              {folder.data?.name || "My Files"}
+            </span>
+          </div>
+        )}
 
-      <FileList
-        listStyle={listStyle}
-        files={items}
-        onSelect={onSelect}
+        {!isTrash && (
+          <Upload
+            ref={dropzoneRef}
+            filesUploaded={() => {
+              setSelectedIds([]);
+              onUpdate();
+            }}
+            uploadFolder={selection.id}
+            onStatus={setStatusNotice}
+          />
+        )}
+
+        <FileList
+          listStyle={listStyle}
+          files={items}
+          onSelect={onSelect}
+          selectedIds={selectedIds}
+          onSelectItem={handleSelectItem}
+          onToggleSelectAll={handleToggleSelectAll}
+          onEditTags={openTagEditor}
+          isTrash={isTrash}
+        />
+      </div>
+
+      <DownloadModal
+        show={showDownloadModal}
         selectedIds={selectedIds}
-        onSelectItem={handleSelectItem}
-        onToggleSelectAll={handleToggleSelectAll}
-        onEditTags={openTagEditor}
-        isTrash={isTrash}
+        selectedCount={selectedCount}
+        onCancel={() => setShowDownloadModal(false)}
+        onComplete={handleDownloadComplete}
       />
 
       <Modal

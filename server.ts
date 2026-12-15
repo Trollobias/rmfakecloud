@@ -1053,14 +1053,27 @@ export function createApp(options: ServerOptions = {}) {
     try {
       const decoded = jwt.verify(extracted.token, JWT_SECRET, {
         algorithms: ["HS256"],
-        audience: WEB_USAGE,
+        audience: [WEB_USAGE, "rmapi"],
         issuer: JWT_ISSUER,
-      }) as WebClaims;
+      }) as WebClaims & { tokenType?: string; DeviceID?: string };
+
+      if (decoded.tokenType === "device") {
+        res.status(401).json({ error: "Authentication required" });
+        return;
+      }
 
       const user = users.get(decoded.UserID);
       if (!user) {
         res.status(401).json({ error: "Authentication required" });
         return;
+      }
+
+      if (decoded.DeviceID) {
+        const devices = Array.isArray(user.devices) ? user.devices : [];
+        if (!devices.some((d) => d.deviceId === decoded.DeviceID)) {
+          res.status(401).json({ error: "Device has been unpaired" });
+          return;
+        }
       }
 
       if (
@@ -1230,6 +1243,20 @@ export function createApp(options: ServerOptions = {}) {
       type: ["application/json", "application/csp-report"],
     })
   );
+  app.use(
+    "/token",
+    express.text({ limit: "64kb", type: "*/*" }),
+    (req, _res, next) => {
+      if (typeof req.body === "string" && req.body.trim().startsWith("{")) {
+        try {
+          req.body = JSON.parse(req.body);
+        } catch {
+          // leave as string; route handler will reject cleanly
+        }
+      }
+      next();
+    }
+  );
 
   // Strict origin allowlist CORS
   app.use((req, res, next) => {
@@ -1310,13 +1337,27 @@ export function createApp(options: ServerOptions = {}) {
 
   app.get("/discovery/v1/endpoints", (req, res) => {
     const host = getRequestHost(req) || "localhost:3000";
-    res.json({ Notifications: host, Webapp: host, MQTT: "" });
+    res.json({
+      Notifications: host,
+      Webapp: host,
+      DocumentStorage: host,
+      MQTT: "",
+    });
   });
 
   app.get("/discovery/v1/webapp", (req, res) => {
     const host = getRequestHost(req) || "localhost:3000";
     res.json({ Host: host, Status: "OK" });
   });
+
+  const serviceHostHandler = (req: Request, res: Response) => {
+    const host = getRequestHost(req) || "localhost:3000";
+    res.json({ Status: "OK", Host: host });
+  };
+  app.get("/service/json/1/document-storage", serviceHostHandler);
+  app.get("/service/json/1/notifications", serviceHostHandler);
+  app.get("/service/json/1/broadcast", serviceHostHandler);
+  app.get("/service/json/1/webapp", serviceHostHandler);
 
   app.get("/settings/v1/beta", (_req, res) => {
     res.json({ enrolled: false, available: true });
@@ -1332,10 +1373,15 @@ export function createApp(options: ServerOptions = {}) {
   app.post("/mdm/v1/instruction/status", noInstruction);
 
   // Device token pairing endpoint
-  app.post("/token/json/2/device/new", (req, res) => {
+  app.post(["/token/json/2/device/new", "/token/json/3/device/new"], (req, res) => {
     if (!checkRateLimit(req, res, "pairing")) return;
-    const code = String(req.body?.code || "").trim().toLowerCase();
+    const bodyObj = req.body && typeof req.body === "object" ? req.body : {};
+    const code = String(bodyObj.code || "")
+      .replace(/[\s-]+/g, "")
+      .trim()
+      .toLowerCase();
     if (!/^[a-f0-9]{8}$/.test(code)) {
+      console.warn("[pairing] Rejected device/new: malformed pairing code");
       res.sendStatus(400);
       return;
     }
@@ -1343,6 +1389,7 @@ export function createApp(options: ServerOptions = {}) {
     if (!entry || Date.now() - entry.createdAt > PAIRING_CODE_TTL_MS) {
       pairingCodes.delete(code);
       persistPairingCodes();
+      console.warn("[pairing] Rejected device/new: unknown or expired pairing code");
       res.sendStatus(400);
       return;
     }
@@ -1355,8 +1402,14 @@ export function createApp(options: ServerOptions = {}) {
     pairingCodes.delete(code);
     persistPairingCodes();
 
-    const rawDesc = String(req.body?.deviceDesc || "remarkable").replace(/[^\w .-]+/g, "").slice(0, 64) || "remarkable";
-    const rawDevId = String(req.body?.deviceID || crypto.randomUUID()).replace(/[^a-zA-Z0-9-]+/g, "").slice(0, 64) || crypto.randomUUID();
+    const rawDesc =
+      String(bodyObj.deviceDesc || "remarkable")
+        .replace(/[^\w .-]+/g, "")
+        .slice(0, 64) || "remarkable";
+    const rawDevId =
+      String(bodyObj.deviceID || crypto.randomUUID())
+        .replace(/[^a-zA-Z0-9_-]+/g, "")
+        .slice(0, 64) || crypto.randomUUID();
 
     const user = users.get(entry.userId)!;
     const devices: PairedDeviceRecord[] = Array.isArray(user.devices) ? user.devices : [];
@@ -1377,6 +1430,7 @@ export function createApp(options: ServerOptions = {}) {
 
     const token = jwt.sign(
       {
+        tokenType: "device",
         deviceDesc: rawDesc,
         deviceID: rawDevId,
         UserID: entry.userId,
@@ -1385,7 +1439,94 @@ export function createApp(options: ServerOptions = {}) {
       JWT_SECRET,
       { algorithm: "HS256", expiresIn: "365d" }
     );
-    res.send(token);
+    res.type("text/plain").send(token);
+  });
+
+  // Exchange persistent device token for short-lived tablet user session token
+  const issueDeviceUserTokenHandler = (req: Request, res: Response) => {
+    const extracted = getAuthCredential(req);
+    if (!extracted || extracted.kind !== "jwt") {
+      res.status(401).json({ error: "Device bearer token required" });
+      return;
+    }
+    try {
+      const decoded = jwt.verify(extracted.token, JWT_SECRET, {
+        algorithms: ["HS256"],
+        audience: ["rmapi", WEB_USAGE],
+      }) as { UserID?: string; deviceID?: string; DeviceID?: string; deviceDesc?: string };
+
+      const uid = String(decoded.UserID || "");
+      const user = users.get(uid);
+      if (!user) {
+        res.status(401).json({ error: "User not found" });
+        return;
+      }
+
+      const devId = String(decoded.deviceID || decoded.DeviceID || "");
+      if (devId) {
+        const devices = Array.isArray(user.devices) ? user.devices : [];
+        if (!devices.some((d) => d.deviceId === devId)) {
+          res.status(401).json({ error: "Device is no longer paired" });
+          return;
+        }
+      }
+
+      const userToken = jwt.sign(
+        {
+          UserID: user.id,
+          Email: user.email,
+          DeviceID: devId,
+          scopes: "sync15 auth:sync",
+          Roles: user.isAdmin ? [ADMIN_ROLE] : ["User"],
+          "auth0-profile": {
+            Email: user.email,
+            UserID: user.id,
+          },
+        },
+        JWT_SECRET,
+        {
+          algorithm: "HS256",
+          expiresIn: "24h",
+          issuer: JWT_ISSUER,
+          audience: ["rmapi"],
+          subject: user.id,
+        }
+      );
+      res.type("text/plain").send(userToken);
+    } catch {
+      res.status(401).json({ error: "Invalid device token" });
+    }
+  };
+
+  app.post("/token/json/2/user/new", issueDeviceUserTokenHandler);
+  app.post("/token/json/2/user/refresh", issueDeviceUserTokenHandler);
+  app.post("/token/json/3/user/new", issueDeviceUserTokenHandler);
+
+  app.post("/token/json/2/device/unregister", (req, res) => {
+    const extracted = getAuthCredential(req);
+    if (!extracted || extracted.kind !== "jwt") {
+      res.status(401).json({ error: "Device bearer token required" });
+      return;
+    }
+    try {
+      const decoded = jwt.verify(extracted.token, JWT_SECRET, {
+        algorithms: ["HS256"],
+        audience: ["rmapi", WEB_USAGE],
+      }) as { UserID?: string; deviceID?: string; DeviceID?: string };
+      const uid = String(decoded.UserID || "");
+      const devId = String(decoded.deviceID || decoded.DeviceID || "");
+      const user = users.get(uid);
+      if (user && devId && Array.isArray(user.devices)) {
+        const next = user.devices.filter((d) => d.deviceId !== devId);
+        if (next.length !== user.devices.length) {
+          user.devices = next;
+          persistUsers();
+        }
+      }
+      res.sendStatus(200);
+    } catch {
+      res.status(401).json({ error: "Invalid device token" });
+    }
   });
 
   // UI API Router
@@ -3560,6 +3701,97 @@ export function createApp(options: ServerOptions = {}) {
     persistDoc(doc, false);
     res.json(toRemarkableMetadata(doc));
   });
+
+  // Sync 1.5 / v3 / v4 root and blob read endpoints for initial pairing & sync handshakes
+  function buildUserSync15Snapshot(uid: string) {
+    const blobs = new Map<string, { data: Buffer; contentType: string }>();
+    const addBlob = (data: Buffer | string, contentType = "application/octet-stream"): string => {
+      const buf = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+      const hash = crypto.createHash("sha256").update(buf).digest("hex");
+      blobs.set(hash, { data: buf, contentType });
+      return hash;
+    };
+
+    const userDocs = Array.from(docs.values())
+      .filter((d) => d.userId === uid)
+      .sort((a, b) => a.id.localeCompare(b.id));
+
+    const rootLines: string[] = ["3"];
+    for (const d of userDocs) {
+      const metaBuf = Buffer.from(JSON.stringify(toRemarkableMetadata(d)), "utf8");
+      const metaHash = addBlob(metaBuf, "application/json");
+      const docLines: string[] = [
+        "3",
+        `${metaHash}:0:${d.id}.metadata:0:${metaBuf.length}`,
+      ];
+      let subCount = 1;
+      let totalSize = metaBuf.length;
+
+      if (!d.isFolder) {
+        const contentObj = {
+          fileType: d.type === "epub" ? "epub" : d.type === "notebook" ? "notebook" : "pdf",
+          tags: normalizeTags(d.tags),
+        };
+        const contentBuf = Buffer.from(JSON.stringify(contentObj), "utf8");
+        const contentHash = addBlob(contentBuf, "application/json");
+        docLines.push(`${contentHash}:0:${d.id}.content:0:${contentBuf.length}`);
+        subCount += 1;
+        totalSize += contentBuf.length;
+
+        const payload =
+          d.content ||
+          createSamplePdf(d.name, [`Document ID: ${d.id}`, `Type: ${d.type || "pdf"}`]);
+        const ext = d.type === "epub" ? "epub" : d.type === "notebook" ? "zip" : "pdf";
+        const payloadHash = addBlob(payload, ext === "pdf" ? "application/pdf" : "application/octet-stream");
+        docLines.push(`${payloadHash}:0:${d.id}.${ext}:0:${payload.length}`);
+        subCount += 1;
+        totalSize += payload.length;
+      }
+
+      const docIndexBuf = Buffer.from(`${docLines.join("\n")}\n`, "utf8");
+      const docIndexHash = addBlob(docIndexBuf, "text/plain");
+      rootLines.push(`${docIndexHash}:80000000:${d.id}:${subCount}:${totalSize}`);
+    }
+
+    const rootIndexBuf = Buffer.from(`${rootLines.join("\n")}\n`, "utf8");
+    const rootHash = addBlob(rootIndexBuf, "text/plain");
+    return { rootHash, blobs };
+  }
+
+  app.get(["/sync/v2/root", "/sync/v3/root", "/sync/v4/root"], authMiddleware, (req: AuthedRequest, res) => {
+    const uid = req.currentUser!.id;
+    const snap = buildUserSync15Snapshot(uid);
+    res.json({
+      hash: snap.rootHash,
+      generation: 1,
+      schemaVersion: 4,
+    });
+  });
+
+  app.get(
+    ["/sync/v2/files/:hash", "/sync/v3/files/:hash", "/sync/v4/files/:hash"],
+    authMiddleware,
+    (req: AuthedRequest, res) => {
+      const uid = req.currentUser!.id;
+      const hash = String(req.params.hash || "").trim();
+      const snap = buildUserSync15Snapshot(uid);
+      if (hash === "root") {
+        const rootBlob = snap.blobs.get(snap.rootHash);
+        if (!rootBlob) {
+          res.sendStatus(404);
+          return;
+        }
+        res.type(rootBlob.contentType).send(rootBlob.data);
+        return;
+      }
+      const hit = snap.blobs.get(hash);
+      if (!hit) {
+        res.sendStatus(404);
+        return;
+      }
+      res.type(hit.contentType).send(hit.data);
+    }
+  );
 
   // Stub remaining non-migrated device API routes (require auth for document-storage/sync)
   app.all("/api/*splat", (_req, res) => {
