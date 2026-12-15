@@ -1,22 +1,15 @@
 import React from "react";
-import { Card, Spinner as BSpinner } from "react-bootstrap";
+import { Spinner as BSpinner } from "react-bootstrap";
 
-export default function Spinner() {
+export default function Spinner({ label = "Loading..." }) {
   return (
-    <Card
-      style={{
-        padding: "8px",
-        display: "flex",
-        width: "fit-content",
-        justifyContent: "space-between",
-        flexDirection: "row",
-        gap: "8px",
-        lineHeight: "1.75em",
-        margin: "auto",
-      }}
+    <div
+      className="rm-card d-inline-flex align-items-center gap-2 px-3 py-2 my-3"
+      role="status"
+      aria-live="polite"
     >
-      <BSpinner animation="grow" role="status" />
-      <span>Loading...</span>
-    </Card>
+      <BSpinner animation="border" size="sm" aria-hidden="true" />
+      <span>{label}</span>
+    </div>
   );
 }

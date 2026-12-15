@@ -1,64 +1,159 @@
 import constants from "../common/constants";
 import { jwtDecode } from "jwt-decode";
 
+let inMemoryToken = null;
+let unauthorizedHandler = null;
+
 class ApiServices {
+  setUnauthorizedHandler(fn) {
+    unauthorizedHandler = fn;
+  }
+
+  clearSession() {
+    inMemoryToken = null;
+  }
+
+  authHeaders() {
+    return inMemoryToken ? { Authorization: `Bearer ${inMemoryToken}` } : {};
+  }
+
   header() {
     return {
       "Content-Type": "application/json",
+      "X-Requested-With": "XMLHttpRequest",
+      ...this.authHeaders(),
     };
   }
-  checkLogin() {
-    if (localStorage.getItem("currentUser")) {
-      return fetch(`${constants.ROOT_URL}/`, {
-        method: "HEAD",
-      }).then(handleError);
+
+  async checkSetup() {
+    const r = await fetch(`${constants.ROOT_URL}/setup`, {
+      method: "GET",
+      credentials: "include",
+    });
+    if (!r.ok) {
+      return { needsSetup: false, registrationOpen: false };
     }
+    return r.json();
   }
+
+  async setupAdmin(setupData) {
+    const r = await fetch(`${constants.ROOT_URL}/setup`, {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "XMLHttpRequest",
+      },
+      body: JSON.stringify(setupData),
+    });
+    if (!r.ok) {
+      const body = await r.json().catch(() => ({}));
+      throw new Error(body.error || r.statusText || "Initial setup failed");
+    }
+    const token = await r.text();
+    inMemoryToken = token;
+    return jwtDecode(token);
+  }
+
+  async register(registerData) {
+    const r = await fetch(`${constants.ROOT_URL}/register`, {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "XMLHttpRequest",
+      },
+      body: JSON.stringify(registerData),
+    });
+    if (!r.ok) {
+      const body = await r.json().catch(() => ({}));
+      throw new Error(body.error || r.statusText || "Registration failed");
+    }
+    const data = await r.json();
+    if (data?.token) {
+      inMemoryToken = data.token;
+      return jwtDecode(data.token);
+    }
+    return this.getMe();
+  }
+
+  async getMe() {
+    const r = await fetch(`${constants.ROOT_URL}/me`, {
+      method: "GET",
+      credentials: "include",
+      headers: this.authHeaders(),
+    });
+    if (!r.ok) {
+      if (r.status === 401) {
+        this.clearSession();
+        return null;
+      }
+      throw new Error("Unable to verify session");
+    }
+    return r.json();
+  }
+
+  checkLogin() {
+    return fetch(`${constants.ROOT_URL}/`, {
+      method: "HEAD",
+      credentials: "include",
+      headers: this.authHeaders(),
+    }).then(handleError);
+  }
+
   login(loginData) {
     return fetch(`${constants.ROOT_URL}/login`, {
       method: "POST",
+      credentials: "include",
       headers: this.header(),
       body: JSON.stringify(loginData),
     })
-      .then((r) => {
+      .then(async (r) => {
         if (!r.ok) {
-          throw new Error(r.statusText);
+          const body = await r.json().catch(() => ({}));
+          throw new Error(body.error || r.statusText || "Invalid credentials");
         }
         return r.text();
       })
       .then((text) => {
-        let user = jwtDecode(text);
-        localStorage.setItem("currentUser", JSON.stringify(user));
-        localStorage.setItem("authToken", text);
-        return user;
+        inMemoryToken = text;
+        return jwtDecode(text);
       });
   }
+
   logout() {
-    removeUser();
-    fetch(`${constants.ROOT_URL}/logout`);
+    this.clearSession();
+    return fetch(`${constants.ROOT_URL}/logout`, {
+      method: "GET",
+      credentials: "include",
+    }).catch(() => {});
   }
 
   upload(parent, files) {
     const formData = new FormData();
     formData.append("parent", parent);
     files.forEach((f) => {
-      // file extensions which are not lowecase break the upload
-
-      // set the file extension to be lower case
-      let sub = f.name.split(".")
-      const ext = sub[sub.length - 1].toLowerCase()
-      sub.pop()
-      sub.push(ext)
-
-      // copy file data to new (lowecase) file
-      const newFile = new File([f], sub.join("."), {type: f.type});
+      const sub = f.name.split(".");
+      const ext = sub[sub.length - 1].toLowerCase();
+      sub.pop();
+      sub.push(ext);
+      const newFile = new File([f], sub.join("."), { type: f.type });
       formData.append("file", newFile);
     });
 
     return fetch(`${constants.ROOT_URL}/documents/upload`, {
       method: "POST",
+      credentials: "include",
+      headers: {
+        "X-Requested-With": "XMLHttpRequest",
+        ...this.authHeaders(),
+      },
       body: formData,
     }).then(async (r) => {
+      if (r.status === 401) {
+        notifyUnauthorized();
+        throw new Error("Authentication required");
+      }
       if (r.status === 409) {
         const body = await r.json();
         const err = new Error(body.error);
@@ -67,7 +162,7 @@ class ApiServices {
         throw err;
       }
       if (!r.ok) {
-        const body = await r.json();
+        const body = await r.json().catch(() => ({}));
         throw new Error(body.error || r.statusText);
       }
       return r.json();
@@ -77,21 +172,24 @@ class ApiServices {
   listPasscodeResets() {
     return fetch(`${constants.ROOT_URL}/passcode/resets`, {
       method: "GET",
+      credentials: "include",
       headers: this.header(),
-    }).then((r) => {
-      handleError(r);
+    }).then(async (r) => {
+      await handleError(r);
       return r.json();
     });
   }
   approvePasscodeReset(uuid) {
-    return fetch(`${constants.ROOT_URL}/passcode/resets/${uuid}/approve`, {
+    return fetch(`${constants.ROOT_URL}/passcode/resets/${encodeURIComponent(uuid)}/approve`, {
       method: "POST",
+      credentials: "include",
       headers: this.header(),
     }).then((r) => handleError(r));
   }
   dismissPasscodeReset(uuid) {
-    return fetch(`${constants.ROOT_URL}/passcode/resets/${uuid}`, {
+    return fetch(`${constants.ROOT_URL}/passcode/resets/${encodeURIComponent(uuid)}`, {
       method: "DELETE",
+      credentials: "include",
       headers: this.header(),
     }).then((r) => handleError(r));
   }
@@ -99,6 +197,7 @@ class ApiServices {
   resetPassword(resetPasswordForm) {
     return fetch(`${constants.ROOT_URL}/profile`, {
       method: "POST",
+      credentials: "include",
       headers: this.header(),
       body: JSON.stringify({
         ...resetPasswordForm,
@@ -109,35 +208,48 @@ class ApiServices {
   listDocument() {
     return fetch(`${constants.ROOT_URL}/documents`, {
       method: "GET",
+      credentials: "include",
       headers: this.header(),
-    }).then((r) => {
-      handleError(r);
+    }).then(async (r) => {
+      await handleError(r);
       return r.json();
     });
   }
   getCode() {
     return fetch(`${constants.ROOT_URL}/newcode`, {
       method: "GET",
+      credentials: "include",
       headers: this.header(),
-    }).then((r) => {
-      handleError(r);
+    }).then(async (r) => {
+      await handleError(r);
       return r.json();
     });
   }
 
   deleteDocument(id) {
-    return fetch(`${constants.ROOT_URL}/documents/${id}`, {
+    return fetch(`${constants.ROOT_URL}/documents/${encodeURIComponent(id)}`, {
       method: "DELETE",
+      credentials: "include",
       headers: this.header(),
     }).then((r) => handleError(r));
   }
+  moveDocument(documentId, parentId) {
+    return fetch(`${constants.ROOT_URL}/documents`, {
+      method: "PUT",
+      credentials: "include",
+      headers: this.header(),
+      body: JSON.stringify({ documentId, parentId }),
+    }).then((r) => handleError(r));
+  }
   download(id, exportType) {
-    let url = `${constants.ROOT_URL}/documents/${id}`;
-    if (exportType) url += `?type=${exportType}`;
+    let url = `${constants.ROOT_URL}/documents/${encodeURIComponent(id)}`;
+    if (exportType) url += `?type=${encodeURIComponent(exportType)}`;
     return fetch(url, {
       method: "GET",
-    }).then((r) => {
-      handleError(r);
+      credentials: "include",
+      headers: this.authHeaders(),
+    }).then(async (r) => {
+      await handleError(r);
       return r.blob();
     });
   }
@@ -145,16 +257,18 @@ class ApiServices {
   createFolder(data) {
     return fetch(`${constants.ROOT_URL}/folders`, {
       method: "POST",
+      credentials: "include",
       headers: this.header(),
       body: JSON.stringify(data),
-    }).then((r) => {
-      handleError(r);
+    }).then(async (r) => {
+      await handleError(r);
       return r.json();
     });
   }
   updateuser(usr) {
     return fetch(`${constants.ROOT_URL}/users`, {
       method: "PUT",
+      credentials: "include",
       headers: this.header(),
       body: JSON.stringify(usr),
     }).then((r) => handleError(r));
@@ -162,13 +276,15 @@ class ApiServices {
   createuser(usr) {
     return fetch(`${constants.ROOT_URL}/users`, {
       method: "POST",
+      credentials: "include",
       headers: this.header(),
       body: JSON.stringify(usr),
     }).then((r) => handleError(r));
   }
   deleteuser(userid) {
-    return fetch(`${constants.ROOT_URL}/users/${userid}`, {
+    return fetch(`${constants.ROOT_URL}/users/${encodeURIComponent(userid)}`, {
       method: "DELETE",
+      credentials: "include",
       headers: this.header(),
     }).then((r) => handleError(r));
   }
@@ -176,15 +292,17 @@ class ApiServices {
   listintegration() {
     return fetch(`${constants.ROOT_URL}/integrations`, {
       method: "GET",
+      credentials: "include",
       headers: this.header(),
-    }).then((r) => {
-      handleError(r);
+    }).then(async (r) => {
+      await handleError(r);
       return r.json();
     });
   }
   updateintegration(integration) {
-    return fetch(`${constants.ROOT_URL}/integrations/${integration.id}`, {
+    return fetch(`${constants.ROOT_URL}/integrations/${encodeURIComponent(integration.id)}`, {
       method: "PUT",
+      credentials: "include",
       headers: this.header(),
       body: JSON.stringify(integration),
     }).then((r) => handleError(r));
@@ -192,38 +310,45 @@ class ApiServices {
   createintegration(integration) {
     return fetch(`${constants.ROOT_URL}/integrations`, {
       method: "POST",
+      credentials: "include",
       headers: this.header(),
       body: JSON.stringify(integration),
     }).then((r) => handleError(r));
   }
   deleteintegration(integrationid) {
-    return fetch(`${constants.ROOT_URL}/integrations/${integrationid}`, {
+    return fetch(`${constants.ROOT_URL}/integrations/${encodeURIComponent(integrationid)}`, {
       method: "DELETE",
+      credentials: "include",
       headers: this.header(),
     }).then((r) => handleError(r));
   }
 }
 
-function removeUser(){
-  localStorage.removeItem("currentUser");
-  localStorage.removeItem("authToken");
-}
-function handleError(r) {
-  if (!r.ok) {
-    if (r.status === 401) {
-      removeUser();
-      window.location.reload(true);
-      return
-    }
-    if (r.headers.get("Content-Type").startsWith("application/json")) {
-      return r.json().then(d => {throw new Error(d.error)});
-    }
-    if (r.status === 400) {
-      return r.text().then(text => {throw new Error(text)})
-    }
-    return Promise.reject(r.status)
+function notifyUnauthorized() {
+  inMemoryToken = null;
+  if (typeof unauthorizedHandler === "function") {
+    unauthorizedHandler();
   }
 }
 
-const apiServices = new ApiServices()
-export default apiServices
+async function handleError(r) {
+  if (!r.ok) {
+    if (r.status === 401) {
+      notifyUnauthorized();
+      throw new Error("Authentication required");
+    }
+    const contentType = r.headers.get("Content-Type") || "";
+    if (contentType.startsWith("application/json")) {
+      const d = await r.json().catch(() => ({}));
+      throw new Error(d.error || r.statusText || "Request failed");
+    }
+    if (r.status === 400 || r.status === 403 || r.status === 429) {
+      const text = await r.text().catch(() => "");
+      throw new Error(text || r.statusText || "Request failed");
+    }
+    throw new Error(`Request failed (${r.status})`);
+  }
+}
+
+const apiServices = new ApiServices();
+export default apiServices;

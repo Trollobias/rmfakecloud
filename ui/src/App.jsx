@@ -1,9 +1,8 @@
-import {useEffect} from "react";
 import { BrowserRouter as Router, Route, Switch } from "react-router-dom";
-import { ToastContainer } from 'react-toastify';
+import { ToastContainer } from "react-toastify";
 
-import apiService from "./services/api.service";
 import { AuthProvider } from "./common/useAuthContext";
+import { ThemeProvider, useTheme } from "./common/useTheme";
 import Role from "./common/Role";
 import { PrivateRoute } from "./components/PrivateRoute";
 import Navigationbar from "./components/Navigation";
@@ -17,32 +16,26 @@ import Integrations from "./pages/Integrations";
 import Profile from "./pages/Profile";
 import Admin from "./pages/Admin";
 import ScreenShare from "./pages/ScreenShare";
+import ExtensionWorkbenchPage from "./pages/Extension";
 import NoMatch from "./pages/404";
 
 import "react-toastify/dist/ReactToastify.css";
-
-import "./App.scss"
+import "./App.scss";
 
 import { pdfjs } from "react-pdf";
-pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-  'pdfjs-dist/build/pdf.worker.min.mjs',
-  import.meta.url,
-).toString(); 
+pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
 
-export default function App() {
-
-  useEffect(() => {
-    apiService.checkLogin()
-  }, [])
+function AppShell() {
+  const { theme } = useTheme();
 
   return (
     <>
       <AuthProvider>
         <Router>
-          <div style={{display: "flex", flexDirection: "column", height: "100%"}}>
+          <div className="rm-app-shell">
             <Navigationbar />
             <PasscodeResets />
-            <div style={{flex: "1 1 auto", minHeight: 0, overflow: "hidden"}}>
+            <main className="rm-main-region">
               <Switch>
                 <PrivateRoute exact path="/" component={Home} />
                 <PrivateRoute path="/documents/:itemId?" component={Documents} />
@@ -52,16 +45,29 @@ export default function App() {
                 <PrivateRoute path="/integrations" component={Integrations} />
                 <PrivateRoute path="/profile" component={Profile} />
                 <PrivateRoute path="/screenshare" component={ScreenShare} />
+                <PrivateRoute path="/extension" component={ExtensionWorkbenchPage} />
                 <PrivateRoute path="/admin" roles={[Role.Admin]} component={Admin} />
 
                 <Route path="/login" component={Login} />
+                <Route
+                  path="/register"
+                  render={() => <Login initialMode="register" />}
+                />
                 <Route component={NoMatch} />
               </Switch>
-            </div>
+            </main>
           </div>
         </Router>
       </AuthProvider>
-      <ToastContainer autoClose={2000} />
+      <ToastContainer autoClose={2000} theme={theme} />
     </>
+  );
+}
+
+export default function App() {
+  return (
+    <ThemeProvider>
+      <AppShell />
+    </ThemeProvider>
   );
 }

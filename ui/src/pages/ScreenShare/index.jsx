@@ -1,9 +1,17 @@
-
 import { useState, useEffect, useRef, useCallback } from "react";
-import { Container, Alert, Spinner, Button } from "react-bootstrap";
-import { BsGearFill, BsFullscreenExit, BsArrowCounterclockwise, BsArrowClockwise } from "react-icons/bs";
+import { Spinner, Button } from "react-bootstrap";
+import {
+  BsGearFill,
+  BsFullscreenExit,
+  BsArrowCounterclockwise,
+  BsArrowClockwise,
+  BsBroadcast,
+  BsExclamationCircle,
+  BsWifi,
+} from "react-icons/bs";
 import pako from "pako";
 import constants from "../../common/constants";
+import apiService from "../../services/api.service";
 
 const MSG = {
   FRAMEBUFFER: 0,
@@ -14,13 +22,9 @@ const MSG = {
   HANDSHAKE: 104,
 };
 
-// Frame wire format: [type(1), rectCount(2 BE), deflatedSize(4 BE), zlib...]
 const HEADER_SIZE = 7;
-// Rect wire format (after inflate): [x(2), y(2), w(2), h(2), pixelDataLen(4), pixels...]
 const RECT_HEADER_SIZE = 12;
 
-// Reassembles framebuffer frames split across multiple data-channel messages;
-// other message types pass through untouched.
 class FrameAssembler {
   constructor() {
     this.reset();
@@ -32,7 +36,6 @@ class FrameAssembler {
     this.receivedSize = 0;
   }
 
-  // Returns a complete message ArrayBuffer, or null while a frame is still arriving.
   process(data) {
     if (this.buffer) return this.appendChunk(data);
     if (data.byteLength < HEADER_SIZE) return data;
@@ -127,34 +130,50 @@ const STATUS = {
   WAITING: "waiting",
   CONNECTING: "connecting",
   STREAMING: "streaming",
+  DISCONNECTED: "disconnected",
   ERROR: "error",
 };
 
 const BACKDROP_PRESETS = {
-  white: "#FFFFFF",
-  "off-white": "#F9F6F1",
-  gray: "#2D2D2D",
-  black: "#000000",
+  white: "#FBFBF9",
+  "off-white": "#F4F1EA",
+  gray: "#262930",
+  black: "#111317",
 };
 
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+function isValidBackdropPref(val) {
+  return Boolean(val && (Object.prototype.hasOwnProperty.call(BACKDROP_PRESETS, val) || HEX_COLOR_RE.test(val)));
+}
+
 function getBackdrop() {
-  return localStorage.getItem("screenshare-backdrop") || "black";
+  const saved = localStorage.getItem("screenshare-backdrop");
+  return isValidBackdropPref(saved) ? saved : "black";
 }
 
 function setBackdropPref(val) {
-  localStorage.setItem("screenshare-backdrop", val);
+  if (isValidBackdropPref(val)) {
+    localStorage.setItem("screenshare-backdrop", val);
+  }
 }
 
 function getCustomColor() {
-  return localStorage.getItem("screenshare-custom-color") || "#808080";
+  const saved = localStorage.getItem("screenshare-custom-color");
+  return saved && HEX_COLOR_RE.test(saved) ? saved : "#808080";
 }
 
 function setCustomColorPref(val) {
-  localStorage.setItem("screenshare-custom-color", val);
+  if (val && HEX_COLOR_RE.test(val)) {
+    localStorage.setItem("screenshare-custom-color", val);
+  }
 }
 
 function resolveBackdrop(pref) {
-  return BACKDROP_PRESETS[pref] || pref;
+  if (Object.prototype.hasOwnProperty.call(BACKDROP_PRESETS, pref)) {
+    return BACKDROP_PRESETS[pref];
+  }
+  return pref && HEX_COLOR_RE.test(pref) ? pref : BACKDROP_PRESETS.black;
 }
 
 function isLightColor(hex) {
@@ -167,8 +186,14 @@ function isLightColor(hex) {
 
 function api(path, opts = {}) {
   return fetch(`${constants.ROOT_URL}/screenshare/${path}`, {
-    headers: { "Content-Type": "application/json" },
     ...opts,
+    credentials: "include",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Requested-With": "XMLHttpRequest",
+      ...apiService.authHeaders(),
+      ...(opts.headers || {}),
+    },
   });
 }
 
@@ -186,15 +211,25 @@ export default function ScreenShare() {
   const manualRotationRef = useRef(0);
 
   useEffect(() => {
-    if (!showControls) return;
-    const handler = (e) => {
-      if (controlsRef.current && !controlsRef.current.contains(e.target)) {
+    if (!showControls && !poppedOut) return;
+    const onMouseDown = (e) => {
+      if (showControls && controlsRef.current && !controlsRef.current.contains(e.target)) {
         setShowControls(false);
       }
     };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, [showControls]);
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        if (showControls) setShowControls(false);
+        else if (poppedOut) setPoppedOut(false);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [showControls, poppedOut]);
 
   useEffect(() => {
     if (!poppedOut) return;
@@ -211,11 +246,13 @@ export default function ScreenShare() {
     window.addEventListener("resize", check);
     return () => window.removeEventListener("resize", check);
   }, [poppedOut, manualRotation]);
+
   const videoRef = useRef(null);
   const pcRef = useRef(null);
   const dcRef = useRef(null);
   const roomIdRef = useRef(null);
   const tabletClientIdRef = useRef(null);
+  const disconnectedRef = useRef(false);
 
   const cleanup = useCallback(() => {
     dcRef.current = null;
@@ -276,7 +313,7 @@ export default function ScreenShare() {
           const cx = (lastPenX - cw / 2) * scaleX;
           const cy = (lastPenY - ch / 2) * scaleY;
 
-          const rad = rot * Math.PI / 180;
+          const rad = (rot * Math.PI) / 180;
           const rx = cx * Math.cos(rad) - cy * Math.sin(rad);
           const ry = cx * Math.sin(rad) + cy * Math.cos(rad);
 
@@ -284,8 +321,8 @@ export default function ScreenShare() {
           const screenY = rect.top + rect.height / 2 + ry;
 
           cursor.style.display = "block";
-          cursor.style.left = (screenX - 4) + "px";
-          cursor.style.top = (screenY - 4) + "px";
+          cursor.style.left = screenX - 4 + "px";
+          cursor.style.top = screenY - 4 + "px";
         }
 
         dc.onopen = () => {
@@ -293,15 +330,6 @@ export default function ScreenShare() {
           const buf = new ArrayBuffer(header.length + 2);
           new Uint8Array(buf).set(header);
           dc.send(buf);
-          pc.getStats().then(stats => {
-            stats.forEach(s => {
-              if (s.type === "candidate-pair" && s.state === "succeeded") {
-                const local = stats.get(s.localCandidateId);
-                const remote = stats.get(s.remoteCandidateId);
-                console.log("[screenshare] peer:", remote?.address, s.nominated ? "(active)" : "");
-              }
-            });
-          });
         };
 
         dc.onmessage = (e) => {
@@ -329,8 +357,12 @@ export default function ScreenShare() {
                 if (!ctx) break;
                 for (const rect of msg.rects) {
                   const { width: w, height: h } = rect.imageData;
-                  if (rect.x === 0 && rect.y === 0 &&
-                      w >= screenWidth * 0.9 && h >= screenHeight * 0.9) {
+                  if (
+                    rect.x === 0 &&
+                    rect.y === 0 &&
+                    w >= screenWidth * 0.9 &&
+                    h >= screenHeight * 0.9
+                  ) {
                     screenWidth = w;
                     screenHeight = h;
                     canvas.width = screenWidth;
@@ -352,7 +384,7 @@ export default function ScreenShare() {
                 if (newRotation !== rotation) {
                   const prev = rotation;
                   rotation = newRotation;
-                  setManualRotation(r => r + ((newRotation - prev + 540) % 360 - 180));
+                  setManualRotation((r) => r + (((newRotation - prev + 540) % 360) - 180));
                 }
                 break;
               }
@@ -373,14 +405,9 @@ export default function ScreenShare() {
         };
       };
 
-      // Don't trickle ICE candidates. The tablet crashes on mDNS candidates.
-      // The SDP answer already contains our ICE info for LAN connectivity.
       pc.onicecandidate = () => {};
 
-      pc.oniceconnectionstatechange = () =>
-
       pc.onconnectionstatechange = () => {
-
         if (
           pc.connectionState === "failed" ||
           pc.connectionState === "disconnected"
@@ -410,7 +437,7 @@ export default function ScreenShare() {
       const pc = setupPeerConnection(data.iceServers);
 
       const msgs = data.messages || [];
-      const offerMsg = msgs.find(m => {
+      const offerMsg = msgs.find((m) => {
         let p = m.payload;
         if (p && p.type === "webtrc" && p.payload) p = p.payload;
         return p && p.type === "offer";
@@ -430,17 +457,18 @@ export default function ScreenShare() {
         if (!inner) continue;
         if (inner.type === "webtrc" && inner.payload) inner = inner.payload;
         if (inner.type === "candidate") {
-          await pc.addIceCandidate(new RTCIceCandidate({
-            candidate: inner.candidate,
-            sdpMid: inner.mid || "0",
-          }));
+          await pc.addIceCandidate(
+            new RTCIceCandidate({
+              candidate: inner.candidate,
+              sdpMid: inner.mid || "0",
+            })
+          );
         }
       }
 
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
 
-      // Wait for ICE gathering to complete so relay candidates are in the SDP
       if (pc.iceGatheringState !== "complete") {
         await new Promise((resolve) => {
           const check = () => {
@@ -484,10 +512,10 @@ export default function ScreenShare() {
     return () => clearInterval(check);
   }, [status, joinRoom]);
 
-  useEffect(() => { manualRotationRef.current = manualRotation; }, [manualRotation]);
+  useEffect(() => {
+    manualRotationRef.current = manualRotation;
+  }, [manualRotation]);
   useEffect(() => cleanup, [cleanup]);
-
-  const disconnectedRef = useRef(false);
 
   const disconnect = () => {
     if (dcRef.current && dcRef.current.readyState === "open") {
@@ -499,66 +527,121 @@ export default function ScreenShare() {
     setPoppedOut(false);
     setShowControls(false);
     disconnectedRef.current = true;
-    setStatus(STATUS.ERROR);
-    setErrorMsg("Disconnected. Start a new screenshare session from the tablet to reconnect.");
+    setErrorMsg("");
+    setStatus(STATUS.DISCONNECTED);
   };
 
   const reconnect = () => {
     disconnectedRef.current = false;
+    setErrorMsg("");
     setStatus(STATUS.WAITING);
   };
 
-
   return (
-    <Container className="mt-4">
-      {status === STATUS.ERROR && (
-        <Alert variant="info">
-          {errorMsg}
-          {disconnectedRef.current && (
-            <Button variant="outline-primary" size="sm" className="ms-3" onClick={reconnect}>
+    <div className="rm-page">
+      <div className="rm-page-header">
+        <div>
+          <h1 className="rm-page-title">Screen Share</h1>
+          <p className="rm-page-subtitle">
+            View a live stream from your reMarkable tablet over WebRTC.
+          </p>
+        </div>
+      </div>
+
+      <div style={{ maxWidth: "760px" }}>
+        {status === STATUS.ERROR && (
+          <div className="rm-status-banner is-error align-items-center justify-content-between flex-wrap" role="alert">
+            <div className="d-flex align-items-start gap-2">
+              <BsExclamationCircle size={18} aria-hidden="true" className="mt-1 flex-shrink-0" />
+              <div>
+                <strong>Connection error:</strong> {errorMsg}
+              </div>
+            </div>
+            <Button variant="primary" size="sm" onClick={reconnect}>
+              Retry
+            </Button>
+          </div>
+        )}
+
+        {status === STATUS.DISCONNECTED && (
+          <div className="rm-status-banner align-items-center justify-content-between flex-wrap" role="status">
+            <div className="d-flex align-items-start gap-2">
+              <BsBroadcast size={18} aria-hidden="true" className="mt-1 flex-shrink-0" />
+              <div>
+                <strong>Session disconnected.</strong> Start a new screen share from your tablet or reconnect to wait for the stream.
+              </div>
+            </div>
+            <Button variant="primary" size="sm" onClick={reconnect}>
               Reconnect
             </Button>
-          )}
-        </Alert>
-      )}
+          </div>
+        )}
 
-      {status === STATUS.WAITING && (
-        <Alert variant="info">
-          <Spinner animation="border" size="sm" className="me-2" />
-          Waiting for reMarkable to start screen sharing...
-        </Alert>
-      )}
+        {status === STATUS.WAITING && (
+          <div className="rm-card p-4 d-flex flex-column gap-3">
+            <div className="d-flex align-items-center gap-3">
+              <Spinner animation="border" size="sm" aria-hidden="true" />
+              <div>
+                <div className="fw-semibold">Waiting for tablet stream</div>
+                <div style={{ color: "var(--rm-text-secondary)", fontSize: "0.9375rem" }}>
+                  Polling for an active screen share room from your paired reMarkable device.
+                </div>
+              </div>
+            </div>
+            <div className="rm-prose" style={{ fontSize: "0.9375rem", color: "var(--rm-text-secondary)" }}>
+              <strong style={{ color: "var(--rm-text)" }}>How to start:</strong> On your tablet, open a notebook and select{" "}
+              <strong>Screen Share</strong> from the sharing menu. This view connects automatically once the room is active.
+            </div>
+          </div>
+        )}
 
-      {status === STATUS.CONNECTING && (
-        <Alert variant="info">
-          <Spinner animation="border" size="sm" className="me-2" />
-          Connecting to reMarkable...
-        </Alert>
-      )}
+        {status === STATUS.CONNECTING && (
+          <div className="rm-status-banner" role="status" aria-live="polite">
+            <BsWifi size={18} aria-hidden="true" className="mt-1 flex-shrink-0" />
+            <div>
+              <strong>Connecting:</strong> Negotiating WebRTC session with your device...
+            </div>
+          </div>
+        )}
+      </div>
 
       <div
-        style={poppedOut ? {
-          position: "fixed",
-          inset: 0,
-          zIndex: 9999,
-          background: resolveBackdrop(backdrop),
-          display: status === STATUS.STREAMING ? "flex" : "none",
-          flexDirection: "column",
-          alignItems: "center",
-          justifyContent: "center",
-          paddingTop: controlsPosition === "top" ? 40 : 0,
-          paddingRight: controlsPosition === "right" ? 50 : 0,
-        } : {
-          display: status === STATUS.STREAMING ? "flex" : "none",
-          flexDirection: "column",
-          alignItems: "center",
-        }}
+        style={
+          poppedOut
+            ? {
+                position: "fixed",
+                inset: 0,
+                zIndex: 9999,
+                background: resolveBackdrop(backdrop),
+                display: status === STATUS.STREAMING ? "flex" : "none",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                paddingTop: controlsPosition === "top" ? 48 : 0,
+                paddingRight: controlsPosition === "right" ? 56 : 0,
+              }
+            : {
+                display: status === STATUS.STREAMING ? "flex" : "none",
+                flexDirection: "column",
+                alignItems: "center",
+                gap: "12px",
+              }
+        }
       >
+        {!poppedOut && status === STATUS.STREAMING && (
+          <div className="rm-status-banner is-success w-100" style={{ maxWidth: "640px" }}>
+            <BsBroadcast size={18} aria-hidden="true" className="mt-1 flex-shrink-0" />
+            <div>
+              <strong>Live stream active</strong> — Receiving frames from reMarkable.
+            </div>
+          </div>
+        )}
+
         {(() => {
-          const isRotated = ((manualRotation % 360) + 360) % 360 % 180 !== 0;
+          const isRotated = ((((manualRotation % 360) + 360) % 360) % 180) !== 0;
           const canvasStyle = {
             background: "#000",
-            borderRadius: poppedOut ? 0 : "4px",
+            borderRadius: poppedOut ? 0 : "8px",
             transform: `rotate(${manualRotation}deg)`,
             transition: "transform 0.3s ease",
           };
@@ -574,14 +657,29 @@ export default function ScreenShare() {
             }
             canvasStyle.width = "auto";
           } else if (isRotated) {
-            canvasStyle.height = "70vh";
+            canvasStyle.maxHeight = "min(70vh, 100%)";
+            canvasStyle.maxWidth = "100%";
             canvasStyle.width = "auto";
           } else {
             canvasStyle.width = "100%";
             canvasStyle.maxWidth = "min(600px, 100%)";
           }
-          return <canvas ref={videoRef} style={canvasStyle} />;
+          return (
+            <div
+              style={{
+                width: "100%",
+                maxWidth: poppedOut ? "100%" : "640px",
+                overflow: "hidden",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <canvas ref={videoRef} style={canvasStyle} />
+            </div>
+          );
         })()}
+
         <div
           id="pen-cursor"
           style={{
@@ -595,122 +693,218 @@ export default function ScreenShare() {
             zIndex: 10000,
           }}
         />
+
         {(() => {
-          const light = poppedOut && isLightColor(resolveBackdrop(backdrop));
-          const btnVar = poppedOut ? (light ? "outline-dark" : "outline-light") : "outline-secondary";
+          const btnVar = poppedOut ? "outline-light" : "outline-secondary";
           if (poppedOut) {
             return (
-              <div ref={controlsRef} style={{
-                position: "fixed",
-                top: 8,
-                right: 8,
-                zIndex: 10001,
-                display: "flex",
-                flexDirection: "column",
-                alignItems: controlsPosition === "right" ? "center" : "flex-end",
-                gap: 4,
-                maxHeight: "calc(100vh - 16px)",
-                overflowY: "auto",
-              }}>
-                <div style={{ display: "flex", flexDirection: controlsPosition === "right" ? "column" : "row", gap: 4 }}>
-                  {controlsPosition === "right" ? (
-                    <>
-                      <Button variant={btnVar} size="sm" onClick={() => setPoppedOut(false)} title="Exit fullscreen">
-                        <BsFullscreenExit />
-                      </Button>
-                      <Button variant={btnVar} size="sm" onClick={() => { setShowControls((s) => { if (!s) setPinnedPosition(controlsPosition); return !s; }); }} title="Options">
-                        <BsGearFill />
-                      </Button>
-                    </>
-                  ) : (
-                    <>
-                      <Button variant={btnVar} size="sm" onClick={() => { setShowControls((s) => { if (!s) setPinnedPosition(controlsPosition); return !s; }); }} title="Options">
-                        <BsGearFill />
-                      </Button>
-                      <Button variant={btnVar} size="sm" onClick={() => setPoppedOut(false)} title="Exit fullscreen">
-                        <BsFullscreenExit />
-                      </Button>
-                    </>
-                  )}
+              <div
+                ref={controlsRef}
+                style={{
+                  position: "fixed",
+                  top: 12,
+                  right: 12,
+                  zIndex: 10001,
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: controlsPosition === "right" ? "center" : "flex-end",
+                  gap: 8,
+                  maxHeight: "calc(100vh - 24px)",
+                  overflowY: "auto",
+                }}
+              >
+                <div
+                  className="rm-scrim-bar"
+                  style={{
+                    display: "flex",
+                    flexDirection: controlsPosition === "right" ? "column" : "row",
+                    gap: 4,
+                  }}
+                >
+                  <Button
+                    variant={btnVar}
+                    size="sm"
+                    onClick={() => setPoppedOut(false)}
+                    aria-label="Exit fullscreen"
+                  >
+                    <BsFullscreenExit aria-hidden="true" />
+                  </Button>
+                  <Button
+                    variant={btnVar}
+                    size="sm"
+                    onClick={() => {
+                      setShowControls((s) => {
+                        if (!s) setPinnedPosition(controlsPosition);
+                        return !s;
+                      });
+                    }}
+                    aria-label="Stream options"
+                    aria-expanded={showControls}
+                  >
+                    <BsGearFill aria-hidden="true" />
+                  </Button>
                 </div>
                 {showControls && (
-                  <div style={{
-                    position: "fixed",
-                    top: (pinnedPosition || controlsPosition) === "right" ? 90 : 8,
-                    right: (pinnedPosition || controlsPosition) === "right" ? 8 : 90,
-                    zIndex: 10002,
-                    display: "flex", flexDirection: "column", gap: 4,
-                    background: light ? "rgba(255,255,255,0.95)" : "rgba(0,0,0,0.9)",
-                    borderRadius: 6, padding: 8,
-                    alignItems: "stretch", minWidth: 160,
-                  }}>
-                    <div style={{ display: "flex", gap: 4 }}>
-                      <Button variant={btnVar} size="sm" onClick={() => setManualRotation((r) => r - 90)} title="Rotate counter-clockwise" style={{ flex: 1, whiteSpace: "nowrap" }}>
-                        <BsArrowCounterclockwise /> Rotate L
+                  <div
+                    className="rm-card"
+                    style={{
+                      position: "fixed",
+                      top: (pinnedPosition || controlsPosition) === "right" ? 104 : 56,
+                      right: 8,
+                      zIndex: 10002,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 12,
+                      padding: 12,
+                      minWidth: 220,
+                    }}
+                  >
+                    <div className="d-flex gap-2">
+                      <Button
+                        variant="outline-secondary"
+                        size="sm"
+                        onClick={() => setManualRotation((r) => r - 90)}
+                      >
+                        <BsArrowCounterclockwise aria-hidden="true" /> Rotate L
                       </Button>
-                      <Button variant={btnVar} size="sm" onClick={() => setManualRotation((r) => r + 90)} title="Rotate clockwise" style={{ flex: 1, whiteSpace: "nowrap" }}>
-                        <BsArrowClockwise /> Rotate R
+                      <Button
+                        variant="outline-secondary"
+                        size="sm"
+                        onClick={() => setManualRotation((r) => r + 90)}
+                      >
+                        <BsArrowClockwise aria-hidden="true" /> Rotate R
                       </Button>
                     </div>
-                    <Button variant={btnVar} size="sm" onClick={disconnect} title="End screenshare session">
+                    <Button variant="outline-danger" size="sm" onClick={disconnect}>
                       Disconnect
                     </Button>
-                    <div style={{ display: "flex", gap: 4, alignItems: "center", justifyContent: "center", marginTop: 2 }}>
-                      {Object.entries(BACKDROP_PRESETS).map(([name, color]) => (
-                        <button
-                          key={name}
-                          title={name}
-                          onClick={() => { setBackdrop(name); setBackdropPref(name); }}
+                    <div>
+                      <div className="mb-2" style={{ fontSize: "0.75rem", fontWeight: 600, color: "var(--rm-text-secondary)" }}>
+                        Backdrop
+                      </div>
+                      <div className="d-flex gap-2 align-items-center justify-content-between">
+                        {Object.entries(BACKDROP_PRESETS).map(([name, color]) => {
+                          const selected = backdrop === name;
+                          return (
+                            <button
+                              key={name}
+                              type="button"
+                              aria-label={`Backdrop ${name}`}
+                              aria-pressed={selected}
+                              onClick={() => {
+                                setBackdrop(name);
+                                setBackdropPref(name);
+                              }}
+                              style={{
+                                width: 40,
+                                height: 40,
+                                borderRadius: 6,
+                                border: selected
+                                  ? "2px solid var(--rm-accent)"
+                                  : "1px solid var(--rm-border-control)",
+                                background: color,
+                                color: isLightColor(color) ? "#111317" : "#ffffff",
+                                cursor: "pointer",
+                                padding: 0,
+                                display: "inline-flex",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                fontSize: "0.75rem",
+                                fontWeight: 700,
+                              }}
+                            >
+                              {selected ? "✓" : ""}
+                            </button>
+                          );
+                        })}
+                        <label
+                          aria-label="Custom backdrop color"
                           style={{
-                            width: 22, height: 22, borderRadius: 3,
-                            border: backdrop === name ? "2px solid #0d6efd" : "1px solid #666",
-                            background: color, cursor: "pointer", padding: 0,
+                            position: "relative",
+                            width: 40,
+                            height: 40,
+                            cursor: "pointer",
+                            margin: 0,
                           }}
-                        />
-                      ))}
-                      <label title="Custom color" style={{ position: "relative", width: 22, height: 22, cursor: "pointer" }}>
-                        <span style={{
-                          display: "block", width: 22, height: 22, borderRadius: 3,
-                          border: !BACKDROP_PRESETS[backdrop] ? "2px solid #0d6efd" : "1px solid #666",
-                          background: "conic-gradient(red, yellow, lime, aqua, blue, magenta, red)",
-                        }} />
-                        <input
-                          type="color"
-                          value={customColor}
-                          onClick={() => { setBackdrop(customColor); setBackdropPref(customColor); }}
-                          onInput={(e) => {
-                            setCustomColor(e.target.value);
-                            setCustomColorPref(e.target.value);
-                            setBackdrop(e.target.value);
-                            setBackdropPref(e.target.value);
-                          }}
-                          style={{ position: "absolute", inset: 0, opacity: 0, cursor: "pointer", width: "100%", height: "100%" }}
-                        />
-                      </label>
+                        >
+                          <span
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              width: 40,
+                              height: 40,
+                              borderRadius: 6,
+                              border: !BACKDROP_PRESETS[backdrop]
+                                ? "2px solid var(--rm-accent)"
+                                : "1px solid var(--rm-border-control)",
+                              background: "conic-gradient(red, yellow, lime, aqua, blue, magenta, red)",
+                              color: "#ffffff",
+                              fontSize: "0.75rem",
+                              fontWeight: 700,
+                              textShadow: "0 1px 2px #000",
+                            }}
+                          >
+                            {!BACKDROP_PRESETS[backdrop] ? "✓" : ""}
+                          </span>
+                          <input
+                            type="color"
+                            value={customColor}
+                            aria-label="Pick custom backdrop color"
+                            onClick={() => {
+                              setBackdrop(customColor);
+                              setBackdropPref(customColor);
+                            }}
+                            onInput={(e) => {
+                              setCustomColor(e.target.value);
+                              setCustomColorPref(e.target.value);
+                              setBackdrop(e.target.value);
+                              setBackdropPref(e.target.value);
+                            }}
+                            style={{
+                              position: "absolute",
+                              inset: 0,
+                              opacity: 0,
+                              cursor: "pointer",
+                              width: "100%",
+                              height: "100%",
+                            }}
+                          />
+                        </label>
+                      </div>
                     </div>
                   </div>
                 )}
               </div>
             );
           }
+
           return (
-            <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 6 }}>
-              <Button variant={btnVar} size="sm" onClick={() => setManualRotation((r) => r - 90)} title="Rotate left">
-                <BsArrowCounterclockwise />
+            <div className="d-flex flex-wrap align-items-center gap-2 mt-2">
+              <Button
+                variant={btnVar}
+                onClick={() => setManualRotation((r) => r - 90)}
+                aria-label="Rotate left"
+              >
+                <BsArrowCounterclockwise aria-hidden="true" />
               </Button>
-              <Button variant={btnVar} size="sm" onClick={() => setManualRotation((r) => r + 90)} title="Rotate right">
-                <BsArrowClockwise />
+              <Button
+                variant={btnVar}
+                onClick={() => setManualRotation((r) => r + 90)}
+                aria-label="Rotate right"
+              >
+                <BsArrowClockwise aria-hidden="true" />
               </Button>
-              <Button variant={btnVar} size="sm" onClick={() => setPoppedOut(true)}>
+              <Button variant="primary" onClick={() => setPoppedOut(true)}>
                 Fullscreen
               </Button>
-              <Button variant={btnVar} size="sm" onClick={disconnect}>
+              <Button variant="outline-danger" onClick={disconnect}>
                 Disconnect
               </Button>
             </div>
           );
         })()}
       </div>
-    </Container>
+    </div>
   );
 }

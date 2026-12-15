@@ -1,0 +1,5 @@
+{
+  "name": "rmfakecloud",
+  "description": "Self-hosted reMarkable Cloud replacement with document management, device pairing, integrations, user administration, and screen sharing.",
+  "requestFramePermissions": []
+}

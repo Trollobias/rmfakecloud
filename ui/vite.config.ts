@@ -22,7 +22,6 @@ export default defineConfig({
   css: {
     preprocessorOptions: {
       scss: {
-        api: "modern-compiler",
         silenceDeprecations: [
           "mixed-decls",
           "color-functions",
@@ -33,13 +32,17 @@ export default defineConfig({
     },
   },
   server: {
-	open: true,
-	port: 3001,
+    open: false,
+    host: "0.0.0.0",
+    port: 3000,
+    hmr: false,
+    ws: false,
+    allowedHosts: true,
     proxy: {
       "/ui/api": {
-		target: "http://localhost:3000",
-		changeOrigin: true
-	  }
+        target: "http://localhost:3000",
+        changeOrigin: true,
+      },
     },
   },
 });

@@ -1,12 +1,11 @@
-//$background1: #211E1C;
-$background1: rgb(33,37,41);
-$background2: #0f0f0f;
+/* Theme tokens are defined in App.scss via CSS custom properties for light & dark themes. */
+$background1: var(--rm-surface);
+$background2: var(--rm-canvas);
 
-$foreground1: #f8f7f6;
-$foreground2: #e8e3d9;
-$foreground3: #e4dbaf;
+$foreground1: var(--rm-text);
+$foreground2: var(--rm-text-secondary);
+$foreground3: var(--rm-text-muted);
 
-$action-rgb: 238, 123, 48;
-$action: #EE7B30;
-$accept: #00e676;
-$reject: #ff1744;
+$action: var(--rm-accent);
+$accept: var(--rm-success);
+$reject: var(--rm-danger);

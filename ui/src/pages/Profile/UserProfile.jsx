@@ -1,25 +1,22 @@
 import React, { useState, useEffect } from "react";
 import { toast } from "react-toastify";
 import { useHistory } from "react-router-dom";
-import { toast } from "react-toastify";
-//import { useParams } from "react-router-dom";
-import Form from "react-bootstrap/Form";
-import Button from "react-bootstrap/Button";
+import { Button, Form } from "react-bootstrap";
+import { BsExclamationCircle } from "react-icons/bs";
 
 import NoMatch from "../404";
-import Spinner from "../../components/Spinner";
+import { CardSkeleton } from "../../components/SkeletonBlock";
 import useFetch from "../../hooks/useFetch";
 import apiService from "../../services/api.service";
 
 const userListUrl = "users";
 
-export default function UserProfile(userid) {
-  //const { userid } = useParams();
-
+export default function UserProfile({ userid }) {
   const { data: user, loading, error } = useFetch(`${userListUrl}/${userid}`);
   const history = useHistory();
 
   const [formErrors, setFormErrors] = useState({});
+  const [saving, setSaving] = useState(false);
   const [profileForm, setProfileForm] = useState({
     newPassword: "",
     email: "",
@@ -27,10 +24,9 @@ export default function UserProfile(userid) {
 
   useEffect(() => {
     if (!user) return;
-
     setProfileForm((oldState) => ({
       ...oldState,
-      email: user.email,
+      email: user.email || "",
     }));
   }, [user]);
 
@@ -38,85 +34,83 @@ export default function UserProfile(userid) {
     setProfileForm({ ...profileForm, [target.name]: target.value });
   }
 
-  function formIsValid() {
-    const _errors = {};
-
-    // if (!profileForm.newPassword)
-    //   _errors.error = "newPassword is required";
-
-    setFormErrors(_errors);
-
-    return Object.keys(_errors).length === 0;
-  }
-
   async function handleSubmit(event) {
     event.preventDefault();
-
-    if (!formIsValid()) return;
-
     try {
+      setSaving(true);
       await apiService.updateuser({
         userid,
         newPassword: profileForm.newPassword,
         email: profileForm.email,
       });
-      toast("updated");
-      history.push("/users");
+      toast.success("User updated");
+      history.push("/admin");
     } catch (e) {
-      setFormErrors({ error: e.toString() });
+      setFormErrors({ error: e.message || e.toString() });
+    } finally {
+      setSaving(false);
     }
   }
 
-  if (loading) return <Spinner />;
+  if (loading) {
+    return (
+      <div className="rm-page">
+        <CardSkeleton lines={4} />
+      </div>
+    );
+  }
   if (error) {
-    return <div>{error.message}</div>;
+    return (
+      <div className="rm-page">
+        <div className="rm-status-banner is-error" role="alert">
+          <BsExclamationCircle size={18} aria-hidden="true" className="mt-1 flex-shrink-0" />
+          <div>{error.message || "Failed to load user."}</div>
+        </div>
+      </div>
+    );
   }
   if (!user) return <NoMatch />;
 
   return (
-    <div>
-      <Form onSubmit={handleSubmit}>
-        <Form.Label>UserId</Form.Label>
-        <Form.Control
-          className="font-weight-bold"
-          placeholder={userid}
-          value={user.userid}
-          disabled
-        />
-        <Form.Group controlId="formEmail">
-          <Form.Label>Email address</Form.Label>
-          <Form.Control
-            type="email"
-            className="font-weight-bold"
-            placeholder="Enter email"
-            name="email"
-            value={profileForm.email}
-            onChange={handleChange}
-          />
-        </Form.Group>
-        <Form.Group controlId="formPasswordRepeat">
-          <Form.Label>New Password</Form.Label>
-          <Form.Control
-            type="password"
-            placeholder="new password"
-            value={profileForm.newPassword}
-            name="newPassword"
-            onChange={handleChange}
-          />
-        </Form.Group>
-        <div>
-          <p>Integrations</p>
-          <ul>
-            {user.integrations && user.integrations.map((x, i) => <li>{x}</li>)}
-          </ul>
-        </div>
-        {formErrors.error && (
-          <div className="alert alert-danger">{formErrors.error}</div>
-        )}
-        <Button variant="primary" type="submit">
-          Save
-        </Button>
-      </Form>
+    <div className="rm-page">
+      <div className="rm-card p-4" style={{ maxWidth: "560px" }}>
+        <Form onSubmit={handleSubmit} className="rm-form-narrow d-flex flex-column gap-3" noValidate>
+          <Form.Group controlId="profile-user-id">
+            <Form.Label>User ID</Form.Label>
+            <Form.Control value={user.userid} disabled className="rm-mono" />
+            <div className="rm-field-help">User IDs cannot be changed after creation.</div>
+          </Form.Group>
+          <Form.Group controlId="formEmail">
+            <Form.Label>Email Address</Form.Label>
+            <Form.Control
+              type="email"
+              name="email"
+              value={profileForm.email}
+              onChange={handleChange}
+            />
+          </Form.Group>
+          <Form.Group controlId="formPasswordRepeat">
+            <Form.Label>New Password</Form.Label>
+            <Form.Control
+              type="password"
+              value={profileForm.newPassword}
+              name="newPassword"
+              onChange={handleChange}
+            />
+          </Form.Group>
+          {formErrors.error && (
+            <div className="rm-status-banner is-error" role="alert">
+              <BsExclamationCircle size={18} aria-hidden="true" className="mt-1 flex-shrink-0" />
+              <div>{formErrors.error}</div>
+            </div>
+          )}
+          <div>
+            <Button variant="primary" type="submit" disabled={saving}>
+              {saving ? "Saving..." : "Save Changes"}
+            </Button>
+          </div>
+        </Form>
+      </div>
     </div>
   );
 }

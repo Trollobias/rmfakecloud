@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "rmfakecloud PDF Pusher",
+  "version": "1.0.0",
+  "description": "Print the active web page to PDF via Chrome Debugger and upload directly to your self-hosted rmfakecloud server.",
+  "permissions": [
+    "debugger",
+    "activeTab",
+    "storage",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Push page to rmfakecloud",
+    "default_popup": "popup.html"
+  },
+  "options_page": "options.html"
+}

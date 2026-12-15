@@ -1,27 +1,27 @@
-ARG VERSION=0.0.0
-FROM --platform=$BUILDPLATFORM node:26 AS uibuilder
-ENV PNPM_HOME="/pnpm"
-ENV PATH="$PNPM_HOME:$PATH"
-RUN npm install -g corepack@latest && corepack enable pnpm && corepack install -g pnpm@latest-9
+FROM node:22-alpine AS builder
+WORKDIR /app
 
-WORKDIR /src
-#COPY ui/package.json ui/pnpm-lock.yaml /src
-#RUN pnpm fetch 
+COPY package.json bun.lock* ./
+COPY ui/package.json ./ui/
+RUN npm install --workspaces --ignore-scripts
 
-COPY ui .
-RUN pnpm install && pnpm build
-
-FROM golang:bookworm AS gobuilder
-ARG VERSION
-WORKDIR /src
 COPY . .
-COPY --from=uibuilder /src/dist ./ui/dist
-#RUN apk add git
-RUN go generate ./... && CGO_ENABLED=0 go build -ldflags "-s -w -X main.version=${VERSION}" -o rmfakecloud-docker ./cmd/rmfakecloud/
+RUN npm --workspace=ui run build
 
-FROM scratch
+FROM node:22-alpine AS runner
+WORKDIR /app
+ENV NODE_ENV=production
+ENV PORT=3000
+
+RUN addgroup -S appgroup && adduser -S appuser -G appgroup
+
+COPY --from=builder /app/package.json ./
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/server.ts ./
+COPY --from=builder /app/ui/package.json ./ui/package.json
+COPY --from=builder /app/ui/dist ./ui/dist
+
+USER appuser
 EXPOSE 3000
-ADD ./docker/rootfs.tar /
-COPY --from=gobuilder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
-COPY --from=gobuilder /src/rmfakecloud-docker /
-ENTRYPOINT ["/rmfakecloud-docker"]
+
+CMD ["npx", "--no-install", "tsx", "server.ts"]

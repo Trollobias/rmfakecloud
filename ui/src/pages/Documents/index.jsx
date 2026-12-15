@@ -1,71 +1,39 @@
-import DocumentTree from "./Tree";
-import apiservice from "../../services/api.service"
-import { useEffect, useRef, useState } from "react";
+import DocumentTree, { findNodeById } from "./Tree";
+import apiservice from "../../services/api.service";
+import { useEffect, useState } from "react";
 import { useParams, useHistory } from "react-router-dom";
-import { Container, Row, Col } from "react-bootstrap";
+import { Button, Form, InputGroup, Offcanvas } from "react-bootstrap";
+import { BsExclamationCircle, BsSearch, BsX } from "react-icons/bs";
+import { toast } from "react-toastify";
+
 import File from "./File";
 import Folder from "./Folder";
-import Navbar from 'react-bootstrap/Navbar';
-import { BsSearch } from "react-icons/bs";
-import Form from 'react-bootstrap/Form';
-import Button from 'react-bootstrap/Button';
-import InputGroup from 'react-bootstrap/InputGroup';
-import { toast } from "react-toastify";
+import { CardSkeleton } from "../../components/SkeletonBlock";
 import { useAuthState } from "../../common/useAuthContext";
-
 import styles from "./Documents.module.scss";
 
 export default function DocumentList() {
   const [selected, setSelected] = useState(null);
   const [term, setTerm] = useState("");
   const [showSearch, setShowSearch] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [counter, setCounter] = useState(0);
-  const [entries, setEntries] = useState([])
-  const [initialSelectionSet, setInitialSelectionSet] = useState(false);
-  const [treeHeight, setTreeHeight] = useState(700);
+  const [entries, setEntries] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
 
   const { itemId } = useParams();
   const history = useHistory();
-  const { state: { user } } = useAuthState();
+  const {
+    state: { user },
+  } = useAuthState();
 
-  const treeRef = useRef(null);
-  const treeContainerRef = useRef(null);
-  const lastSelectedId = useRef(null);
-
-  useEffect(() => {
-    lastSelectedId.current = selected?.id || null;
-  }, [selected]);
-
-  useEffect(() => {
-    if (lastSelectedId.current && treeRef.current && typeof treeRef.current.get === 'function') {
-      const node = treeRef.current.get(lastSelectedId.current);
-      if (node && node !== selected) {
-        setSelected(node);
-      }
-    }
-  }, [entries]);
-
-  const toggleNode = (node) => {
-    if (node == null) {
-      return
-    }
-    if (typeof node.toggle !== 'function') {
-      return
-    }
-
-    node.toggle()
-  }
-
-  // select from tree. node must extend NodeApi from react-arborist
   const onSelect = (node) => {
     setSelected(node);
-    toggleNode(node);
-
-    // Update URL with selected item ID
+    setDrawerOpen(false);
     if (node && node.id) {
-      // Don't add root and trash to URL, keep as /documents
-      if (node.id === 'root' || node.id === 'trash') {
-        history.push('/documents');
+      if (node.id === "root" || node.id === "trash") {
+        history.push("/documents");
       } else {
         history.push(`/documents/${node.id}`);
       }
@@ -73,189 +41,169 @@ export default function DocumentList() {
   };
 
   const onUpdate = () => {
-    setCounter(prev => prev+1);
+    setCounter((prev) => prev + 1);
   };
 
   useEffect(() => {
-    // Only auto-select first item if there's no itemId in URL
-    if (
-      !initialSelectionSet &&
-      !itemId &&
-      selected === null &&
-      treeRef.current &&
-      treeRef.current.root &&
-      treeRef.current.root.children[0]
-    ) {
-      setSelected(treeRef.current.root.children[0]);
-      setInitialSelectionSet(true);
-    }
-  }, [entries, selected, initialSelectionSet, itemId]);
+    let active = true;
+    const loadDocs = async () => {
+      try {
+        setLoadError("");
+        const { Trash, Entries } = await apiservice.listDocument();
+        if (!active) return;
 
-  useEffect(() => {
-    const resizeObserver = new ResizeObserver((event) => {
-      setTreeHeight(event[0].contentBoxSize[0].blockSize);
-    });
+        const root = {
+          id: "root",
+          name: "My Files",
+          isFolder: true,
+          icon: "device",
+          children: Entries || [],
+        };
+        const trash = {
+          id: "trash",
+          name: "Trash",
+          isFolder: true,
+          icon: "trash",
+          children: Trash || [],
+        };
+        const treeEntries = [root, trash];
+        setEntries(treeEntries);
 
-    if (treeContainerRef.current) {
-      resizeObserver.observe(treeContainerRef.current);
-    }
-
-    return () => {
-      resizeObserver.disconnect();
-    };
-  }, []);
-
-	useEffect(() => {
-		const loadDocs = async () => {
-			const { Trash, Entries } = await apiservice.listDocument()
-
-			const root = {
-				id: "root",
-				name: "My Files",
-				isFolder: true,
-				icon: "device",
-				children: Entries,
-			}
-			const trash = {
-				id: "trash",
-				name: "Trash",
-				isFolder: true,
-				icon: "trash",
-				children: Trash,
-			}
-			setEntries([root, trash]);
-		}
-
-		loadDocs().catch(e => toast.error(e));
-	},[counter])
-
-  // Helper function to recursively search for an item by ID in the tree
-  // Returns both the item and its parent chain
-  const findItemInEntries = (entries, targetId, parent = null) => {
-    for (const entry of entries) {
-      if (entry.id === targetId) {
-        return { item: entry, parent };
-      }
-      if (entry.children && entry.children.length > 0) {
-        const found = findItemInEntries(entry.children, targetId, entry);
-        if (found) return found;
-      }
-    }
-    return null;
-  };
-
-  // Helper to build parent chain for breadcrumb
-  const buildParentChain = (parentItem) => {
-    if (!parentItem) return null;
-
-    const parentNode = {
-      id: parentItem.id,
-      data: parentItem,
-      isLeaf: !parentItem.isFolder,
-      isRoot: parentItem.id === 'root' || parentItem.id === 'trash',
-      // Add a dummy toggle function for compatibility
-      toggle: () => {},
-    };
-
-    // If this parent is not root/trash, try to find its parent
-    if (parentItem.id !== 'root' && parentItem.id !== 'trash') {
-      const grandparentResult = findItemInEntries(entries, parentItem.id);
-      if (grandparentResult && grandparentResult.parent) {
-        parentNode.parent = buildParentChain(grandparentResult.parent);
-      }
-    } else {
-      // This is root or trash - add the internal react-arborist root above it
-      parentNode.parent = {
-        id: '__REACT_ARBORIST_INTERNAL_ROOT__',
-        data: { id: '__REACT_ARBORIST_INTERNAL_ROOT__', name: '' },
-        isLeaf: false,
-        parent: null,
-      };
-    }
-
-    return parentNode;
-  };
-
-  // Handle URL navigation: restore selection from URL parameter
-  useEffect(() => {
-    // Only proceed if we have entries and an itemId
-    if (!entries.length || !itemId || initialSelectionSet) {
-      return;
-    }
-
-    // Find the item in our data
-    const result = findItemInEntries(entries, itemId);
-
-    if (!result) {
-      // Item doesn't exist in our data
-      toast.warning(`Item not found, returning to root`);
-      history.push('/documents');
-      return;
-    }
-
-    const { item: foundItem, parent: parentItem } = result;
-
-    // Create a pseudo-node object that matches what onSelect expects
-    // React-arborist wraps the data, so the node has both top-level properties
-    // and a 'data' property containing the actual item
-    const pseudoNode = {
-      id: foundItem.id,
-      data: foundItem,
-      isLeaf: !foundItem.isFolder,
-      children: (foundItem.children || []).map(child => ({
-        id: child.id,
-        data: child,
-        isLeaf: !child.isFolder,
-      })),
-      parent: parentItem ? buildParentChain(parentItem) : null,
-      isRoot: foundItem.id === 'root' || foundItem.id === 'trash',
-    };
-
-    // Set the selection directly
-    setSelected(pseudoNode);
-    setInitialSelectionSet(true);
-
-    // Try to open parent folders in the tree if possible
-    if (treeRef.current && typeof treeRef.current.openParents === 'function') {
-      // Give tree a moment to render, then open parents
-      setTimeout(() => {
-        if (treeRef.current && typeof treeRef.current.openParents === 'function') {
-          treeRef.current.openParents(itemId);
+        const targetId = itemId || selected?.id || "root";
+        const matched = findNodeById(treeEntries, targetId);
+        if (matched) {
+          setSelected(matched);
+        } else {
+          if (itemId) {
+            toast.warning("Item not found, returning to My Files");
+            history.replace("/documents");
+          }
+          setSelected(findNodeById(treeEntries, "root"));
         }
-      }, 100);
-    }
-  }, [entries, itemId, initialSelectionSet]);
+      } catch (e) {
+        if (active) {
+          const msg = e.message || "Failed to load documents";
+          setLoadError(msg);
+          toast.error(msg);
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+
+    loadDocs();
+    return () => {
+      active = false;
+    };
+  }, [counter, itemId]);
+
+  const railContent = (
+    <>
+      <div className={styles.railHeader}>
+        <span className={styles.railTitle}>{user?.UserID || "Library"}</span>
+        <button
+          type="button"
+          className="rm-icon-btn"
+          onClick={() => {
+            setShowSearch((s) => !s);
+            setTerm("");
+          }}
+          aria-label={showSearch ? "Close folder search" : "Search folders"}
+          aria-expanded={showSearch}
+        >
+          {showSearch ? <BsX size={18} aria-hidden="true" /> : <BsSearch size={16} aria-hidden="true" />}
+        </button>
+      </div>
+
+      {showSearch && (
+        <div className="p-2 border-bottom" style={{ borderColor: "var(--rm-border-subtle)" }}>
+          <Form.Label htmlFor="docs-tree-search" className="mb-1">
+            Filter Folders &amp; Files
+          </Form.Label>
+          <InputGroup>
+            <InputGroup.Text>
+              <BsSearch aria-hidden="true" />
+            </InputGroup.Text>
+            <Form.Control
+              id="docs-tree-search"
+              autoFocus
+              type="search"
+              value={term}
+              onChange={(e) => setTerm(e.target.value)}
+            />
+          </InputGroup>
+        </div>
+      )}
+
+      <div className={styles.railBody}>
+        <DocumentTree
+          selection={selected}
+          onSelect={onSelect}
+          term={term}
+          entries={entries}
+        />
+      </div>
+    </>
+  );
 
   return (
-    <Container fluid style={{height: "100%", display: "flex", flexDirection: "column", overflow: "hidden", padding: "25px 0 20px 0"}}>
-        <Row style={{flex: "1 1 auto", minHeight: 0}}>
-          <Col md={4} style={{display: "flex", flexDirection: "column", height: "100%"}}>
-            <Navbar style={{flexShrink: 0}}>
-              <div className={`${styles.stretch} ${styles.userid}`}>{user.UserID}</div>
-              <Button variant="outline" onClick={() => { setShowSearch(!showSearch); setTerm("") }}><BsSearch/></Button>
-            </Navbar>
+    <div className={styles.docsShell}>
+      <aside className={styles.docsRail} aria-label="Document folders">
+        {railContent}
+      </aside>
 
-            {showSearch && <div style={{flexShrink: 0}}>
-              <InputGroup className="mb-3">
-                <InputGroup.Text>
-                  <BsSearch />
-                </InputGroup.Text>
+      <Offcanvas
+        show={drawerOpen}
+        onHide={() => setDrawerOpen(false)}
+        placement="start"
+        aria-labelledby="docs-drawer-title"
+        style={{ maxWidth: "300px" }}
+      >
+        <Offcanvas.Header closeButton>
+          <Offcanvas.Title id="docs-drawer-title" className="fw-bold fs-6">
+            Folders
+          </Offcanvas.Title>
+        </Offcanvas.Header>
+        <Offcanvas.Body className="p-0 d-flex flex-column">
+          {railContent}
+        </Offcanvas.Body>
+      </Offcanvas>
 
-                <Form.Control autoFocus size="sm" type="text" value={term} onChange={(e) => { setTerm(e.currentTarget.value); }} />
-              </InputGroup>
-            </div>}
-
-            <div ref={treeContainerRef} className={styles.treeContainer} style={{flex: "1 1 auto", minHeight: 0, overflow: "auto"}}>
-              <DocumentTree selection={selected} onSelect={onSelect} treeRef={treeRef} term={term} entries={entries} height={treeHeight} />
+      <section className={styles.docsMain} aria-label="Document workspace">
+        {loading && !selected ? (
+          <CardSkeleton lines={4} />
+        ) : loadError && !selected ? (
+          <div className="rm-status-banner is-error justify-content-between flex-wrap" role="alert">
+            <div className="d-flex align-items-start gap-2">
+              <BsExclamationCircle size={18} aria-hidden="true" className="mt-1 flex-shrink-0" />
+              <div>
+                <strong>Unable to load documents.</strong> {loadError}
+              </div>
             </div>
-          </Col>
-          <Col md={8} style={{display: "flex", flexDirection: "column", height: "100%"}}>
-            <div style={{flex: "1 1 auto", minHeight: 0, overflow: "auto"}}>
-              {selected && selected.isLeaf && <File file={selected} onSelect={onSelect} />}
-              {selected && !selected.isLeaf && <Folder selection={selected} onSelect={onSelect} onUpdate={onUpdate} counter={counter} />}
-            </div>
-          </Col>
-        </Row>
-    </Container>
+            <Button variant="primary" size="sm" onClick={onUpdate}>
+              Retry
+            </Button>
+          </div>
+        ) : (
+          <>
+            {selected && selected.isLeaf && (
+              <File
+                file={selected}
+                onSelect={onSelect}
+                onOpenDrawer={() => setDrawerOpen(true)}
+              />
+            )}
+            {selected && !selected.isLeaf && (
+              <Folder
+                selection={selected}
+                onSelect={onSelect}
+                onUpdate={onUpdate}
+                onOpenDrawer={() => setDrawerOpen(true)}
+              />
+            )}
+          </>
+        )}
+      </section>
+    </div>
   );
 }

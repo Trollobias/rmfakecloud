@@ -1,29 +1,55 @@
-@import "../../theme.scss";
-
 .container {
-  min-height: 85vh;
+  flex: 1 1 auto;
   width: 100%;
   display: flex;
   justify-content: center;
   align-items: center;
+  padding: 24px 16px;
 }
 
 .formContainer {
-  width: 300px;
+  width: 100%;
+  max-width: 440px;
 }
 
-.error {
-  font-size: 0.8rem;
-  color: $reject;
-}
-
-.loginForm {
+.authPrompt {
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 16px;
+  font-size: 0.9375rem;
+  color: var(--rm-text-secondary);
+  text-align: center;
 }
 
-.loginFormItem {
-  display: flex;
-  flex-direction: column;
-  margin-bottom: 10px;
+.authLink {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 4px 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--rm-accent);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1.5px;
+  cursor: pointer;
+  transition: color 150ms ease, background-color 150ms ease;
+
+  &:hover {
+    color: var(--rm-accent-hover);
+    background-color: var(--rm-selected);
+  }
+}
+
+.registrationClosedNote {
+  margin-top: 16px;
+  font-size: 0.875rem;
+  color: var(--rm-text-muted);
+  text-align: center;
+  line-height: 1.5;
 }

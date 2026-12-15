@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
-import constants from "../common/constants"
-
+import constants from "../common/constants";
+import apiService from "../services/api.service";
 
 const useFetch = (url, options) => {
   const [loading, setLoading] = useState(true);
@@ -8,33 +8,44 @@ const useFetch = (url, options) => {
   const [error, setError] = useState(null);
 
   useEffect(() => {
+    let active = true;
     const init = async () => {
       try {
+        setLoading(true);
         const response = await fetch(`${constants.ROOT_URL}/${url}`, {
           method: "GET",
+          credentials: "include",
+          headers: apiService.authHeaders(),
         });
+
+        if (!active) return;
 
         if (response.ok) {
           const json = await response.json();
           setData(json);
+          setError(null);
         } else if (response.status === 401) {
-          // //TODO: fix this hack
-          localStorage.removeItem("currentUser");
-          window.location.replace("/")
+          apiService.clearSession();
+          setError({ status: 401, statusText: "Authentication required" });
         } else {
-          throw response;
+          setError({ status: response.status, statusText: response.statusText });
         }
       } catch (e) {
-        console.error("fetch failed: ", e);
-        setError(e);
+        if (active) {
+          setError({ status: 0, statusText: e?.message || "Network error" });
+        }
       } finally {
-        setLoading(false);
+        if (active) setLoading(false);
       }
     };
 
     init();
-  }, [url, options]); // rerun when...
+    return () => {
+      active = false;
+    };
+  }, [url, options]);
 
   return { data, error, loading };
 };
-export default useFetch
+
+export default useFetch;

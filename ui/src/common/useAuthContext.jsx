@@ -1,27 +1,47 @@
-import React, { useReducer } from "react";
-
-let user = localStorage.getItem("currentUser")
-  ? JSON.parse(localStorage.getItem("currentUser"))
-  : null;
+import React, { useEffect, useReducer } from "react";
+import apiService from "../services/api.service";
 
 export const initialState = {
-  user: "" || user,
+  user: null,
+  initializing: true,
   loading: false,
   errorMessage: null,
 };
+
 const AuthStateContext = React.createContext();
 
 export function useAuthState() {
   const context = React.useContext(AuthStateContext);
   if (context === undefined) {
-    throw new Error("useAuthState must be used within a AuthProvider");
+    throw new Error("useAuthState must be used within an AuthProvider");
   }
-
   return context;
 }
 
 export const AuthProvider = ({ children }) => {
   const [state, dispatch] = useReducer(authReducer, initialState);
+
+  useEffect(() => {
+    apiService.setUnauthorizedHandler(() => {
+      dispatch({ type: "LOGOUT" });
+    });
+
+    let active = true;
+    apiService
+      .getMe()
+      .then((user) => {
+        if (!active) return;
+        dispatch({ type: "SESSION_RESTORED", payload: { user } });
+      })
+      .catch(() => {
+        if (!active) return;
+        dispatch({ type: "SESSION_RESTORED", payload: { user: null } });
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   return (
     <AuthStateContext.Provider value={{ state, dispatch }}>
@@ -30,32 +50,47 @@ export const AuthProvider = ({ children }) => {
   );
 };
 
-function authReducer(initialState, action) {
+function authReducer(state, action) {
   switch (action.type) {
+    case "SESSION_RESTORED":
+      return {
+        ...state,
+        user: action.payload.user || null,
+        initializing: false,
+        errorMessage: null,
+      };
     case "REQUEST_LOGIN":
       return {
-        ...initialState,
+        ...state,
         loading: true,
+        errorMessage: null,
       };
     case "LOGIN_SUCCESS":
       return {
-        ...initialState,
+        ...state,
         user: action.payload.user,
+        initializing: false,
         loading: false,
+        errorMessage: null,
       };
     case "LOGOUT":
       return {
-        ...initialState,
-        user: "",
+        ...state,
+        user: null,
+        initializing: false,
+        loading: false,
       };
-
     case "LOGIN_ERROR":
       return {
-        ...initialState,
+        ...state,
         loading: false,
         errorMessage: action.error,
       };
-
+    case "CLEAR_ERROR":
+      return {
+        ...state,
+        errorMessage: null,
+      };
     default:
       throw new Error(`Unhandled action type: ${action.type}`);
   }
