@@ -778,6 +778,8 @@ export function runLegacyImport(ctx: LegacyImportContext): LegacyImportSummary {
     }
   };
 
+  let pendingAwaitingSetup = 0;
+
   for (const rootInfo of legacyRoots) {
     const rootDir = rootInfo.dir;
     if (!fs.existsSync(rootDir)) continue;
@@ -850,6 +852,7 @@ export function runLegacyImport(ctx: LegacyImportContext): LegacyImportSummary {
         // admin or user profile can reset if no password hash was in legacy folder.
         const fallbackAdmin = Array.from(users.values()).find((u) => u.isAdmin);
         if (!fallbackAdmin) {
+          pendingAwaitingSetup += 1;
           continue;
         }
         resolvedUid = fallbackAdmin.id;
@@ -874,14 +877,25 @@ export function runLegacyImport(ctx: LegacyImportContext): LegacyImportSummary {
     pruneEmptyLegacyDirs(rootDir, protectedRoots);
   }
 
-  console.log(
-    `[legacy-import] summary=${JSON.stringify({
-      imported: summary.imported,
-      verifiedAndDeleted: summary.verifiedAndDeleted,
-      skipped: summary.skipped,
-      failed: summary.failed,
-    })}`
-  );
+  if (
+    summary.sourcesChecked.length > 0 ||
+    summary.imported > 0 ||
+    summary.skipped > 0 ||
+    summary.failed > 0
+  ) {
+    console.log(
+      `[legacy-import] summary=${JSON.stringify({
+        imported: summary.imported,
+        verifiedAndDeleted: summary.verifiedAndDeleted,
+        skipped: summary.skipped,
+        failed: summary.failed,
+      })}`
+    );
+  } else if (pendingAwaitingSetup > 0) {
+    console.log(
+      `[legacy-import] Found ${pendingAwaitingSetup} legacy user folder(s) without user.json; documents will import automatically after initial admin setup.`
+    );
+  }
 
   return summary;
 }

@@ -637,3 +637,54 @@ test("paired devices persist across restarts, enforce owner isolation, and suppo
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("legacy folders without user.json import automatically right after initial /ui/api/setup", async () => {
+  const tmpRoot = makeTempDir("rmfc-setup-import-");
+  try {
+    const dataDir = path.join(tmpRoot, "data");
+    const legacySyncDir = path.join(dataDir, "legacyowner", "sync");
+    fs.mkdirSync(legacySyncDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacySyncDir, "Migrated Paper.pdf"),
+      makeValidPdf("Migrated After Setup")
+    );
+
+    await withServer(
+      {
+        jwtSecret: TEST_SECRET,
+        seedEnvAdmin: null,
+        dataDir,
+      },
+      async (baseUrl) => {
+        const setupRes = await fetch(`${baseUrl}/ui/api/setup`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: "newadmin",
+            password: "StrongAdminPassword!2026",
+          }),
+        });
+        assert.equal(setupRes.status, 201);
+        const token = await setupRes.text();
+
+        const docsRes = await fetch(`${baseUrl}/ui/api/documents`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        assert.equal(docsRes.status, 200);
+        const tree = (await docsRes.json()) as {
+          Entries: Array<{ name: string }>;
+        };
+        assert.ok(
+          tree.Entries.some((e) => e.name === "Migrated Paper"),
+          "Legacy PDF imported into admin library immediately on /setup"
+        );
+        assert.ok(
+          !tree.Entries.some((e) => e.name === "Quick Start"),
+          "Sample Quick Start docs skipped when legacy docs were imported"
+        );
+      }
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

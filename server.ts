@@ -418,18 +418,13 @@ export function createApp(options: ServerOptions = {}) {
   let persistedConfig: PersistedServerConfig = {};
   let legacyImportSummary: LegacyImportSummary | null = null;
 
-  if (configuredDataDir.trim()) {
-    store = initPersistentStore(configuredDataDir.trim());
-    persistedConfig = store.loadAll({
-      users,
-      docs,
-      pairingCodes,
-      passcodeResets,
-    });
-    const importEnabled =
-      options.legacyImportEnabled ??
-      process.env.LEGACY_IMPORT_ENABLED !== "false";
-    legacyImportSummary = runLegacyImport({
+  const importEnabled =
+    options.legacyImportEnabled ??
+    process.env.LEGACY_IMPORT_ENABLED !== "false";
+
+  function runPendingLegacyImport(): LegacyImportSummary | undefined {
+    if (!store) return undefined;
+    return runLegacyImport({
       store,
       users,
       docs,
@@ -441,6 +436,17 @@ export function createApp(options: ServerOptions = {}) {
       sanitizeUid,
       hashPassword,
     });
+  }
+
+  if (configuredDataDir.trim()) {
+    store = initPersistentStore(configuredDataDir.trim());
+    persistedConfig = store.loadAll({
+      users,
+      docs,
+      pairingCodes,
+      passcodeResets,
+    });
+    legacyImportSummary = runPendingLegacyImport() ?? null;
   }
 
   const AUTH_HEADER_NAME = (
@@ -585,6 +591,10 @@ export function createApp(options: ServerOptions = {}) {
         devices: [],
       });
       persistUsers();
+      const postSeedImport = runPendingLegacyImport();
+      if (postSeedImport && postSeedImport.imported > 0) {
+        legacyImportSummary = postSeedImport;
+      }
       seedUserDocuments(uid);
     }
   }
@@ -1260,6 +1270,7 @@ export function createApp(options: ServerOptions = {}) {
     };
     users.set(adminUser.id, adminUser);
     persistUsers();
+    runPendingLegacyImport();
     seedUserDocuments(adminUser.id);
 
     const { token } = issueSessionCookieAndToken(req, res, adminUser);
@@ -2498,12 +2509,17 @@ export function createApp(options: ServerOptions = {}) {
 
 async function startServer() {
   const configuredDataDir = process.env.DATA_DIR?.trim() || "/data";
-  const { app, legacyImportSummary } = createApp({ dataDir: configuredDataDir });
-  if (legacyImportSummary) {
-    console.log(
-      `[startup] storage=${configuredDataDir} imported=${legacyImportSummary.imported} verifiedAndDeleted=${legacyImportSummary.verifiedAndDeleted} failed=${legacyImportSummary.failed}`
-    );
-  }
+  const { app, users, docs, legacyImportSummary } = createApp({ dataDir: configuredDataDir });
+  const importStats =
+    legacyImportSummary &&
+    (legacyImportSummary.imported > 0 ||
+      legacyImportSummary.verifiedAndDeleted > 0 ||
+      legacyImportSummary.failed > 0)
+      ? ` imported=${legacyImportSummary.imported} verifiedAndDeleted=${legacyImportSummary.verifiedAndDeleted} failed=${legacyImportSummary.failed}`
+      : "";
+  console.log(
+    `[startup] storage=${configuredDataDir} users=${users.size} docs=${docs.size}${importStats}`
+  );
 
   const distDir = path.join(__dirname, "ui", "dist");
   const isProd = process.env.NODE_ENV === "production";
