@@ -110,7 +110,7 @@ function updateAdvancedSummary() {
     opts.mediaMode !== 'default' ||
     opts.paperFormat !== 'a4' ||
     opts.landscape;
-  els.advancedSummary.textContent = customized ? '· Custom' : '· Standard print';
+  els.advancedSummary.textContent = customized ? '· Custom' : '· Full page · Auto-fit';
   els.restoreCaptureBtn.classList.toggle('hidden', !customized);
 }
 

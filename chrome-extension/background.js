@@ -1,11 +1,16 @@
 // Manifest V3 Background Service Worker for rmfakecloud PDF Pusher
-// Attaches chrome.debugger (CDP 1.3), enables Page, calls Page.printToPDF,
-// ALWAYS detaches in finally, and uploads the generated PDF binary.
+// Attaches chrome.debugger (CDP 1.3), unclips full-page scroll containers,
+// sweeps lazy content, auto-scales & centers the entire webpage across unlimited
+// PDF pages via Page.printToPDF (ReturnAsStream), ALWAYS restores page state and
+// detaches in finally, then uploads the generated PDF binary.
 
 import {
   base64ToUint8Array,
   buildPrintToPdfParams,
   clearPushStatus,
+  computeCenteredPrintLayout,
+  concatUint8Arrays,
+  getPrintableDimensions,
   isCapturableUrl,
   loadPushStatus,
   loadSettings,
@@ -22,7 +27,10 @@ import {
 } from './shared.js';
 
 const CDP_PROTOCOL_VERSION = '1.3';
+const NORMALIZE_STYLE_ID = '__rmfakecloud_pdf_normalize_v1__';
+const CENTER_STYLE_ID = '__rmfakecloud_pdf_center_v1__';
 const DECLUTTER_STYLE_ID = '__rmfakecloud_pdf_declutter_v1__';
+
 const DECLUTTER_CSS = `
   header[role="banner"],
   nav,
@@ -54,20 +62,363 @@ const DECLUTTER_CSS = `
   }
 `;
 
-function injectDeclutterStyle(styleId, cssText) {
-  if (document.getElementById(styleId)) return true;
-  const style = document.createElement('style');
-  style.id = styleId;
+function buildNormalizeCss(marginInches) {
+  return `
+    @page {
+      margin: ${marginInches}in !important;
+    }
+    html, body {
+      width: 100% !important;
+      max-width: none !important;
+      min-width: 0 !important;
+      height: auto !important;
+      min-height: 0 !important;
+      max-height: none !important;
+      margin: 0 !important;
+      padding-left: 0 !important;
+      padding-right: 0 !important;
+      overflow: visible !important;
+      overflow-x: visible !important;
+      overflow-y: visible !important;
+      transform: none !important;
+      zoom: 1 !important;
+      box-sizing: border-box !important;
+      scroll-behavior: auto !important;
+    }
+    [data-rmfc-unclip="1"] {
+      height: auto !important;
+      min-height: 0 !important;
+      max-height: none !important;
+      overflow: visible !important;
+      overflow-x: visible !important;
+      overflow-y: visible !important;
+      transform: none !important;
+      contain: none !important;
+    }
+    [data-rmfc-unclip-pos="1"] {
+      position: static !important;
+      inset: auto !important;
+      top: auto !important;
+      bottom: auto !important;
+    }
+    [data-rmfc-unclip-flex="1"] {
+      display: block !important;
+    }
+    img, video, canvas, svg {
+      max-width: 100% !important;
+    }
+    pre, code {
+      white-space: pre-wrap !important;
+      overflow-wrap: anywhere !important;
+    }
+  `;
+}
+
+/* ---------------- Page-Context Helpers (injected via chrome.scripting) ---------------- */
+
+function injectStyleTag(styleId, cssText) {
+  let style = document.getElementById(styleId);
+  if (!style) {
+    style = document.createElement('style');
+    style.id = styleId;
+    (document.head || document.documentElement).appendChild(style);
+  }
   style.textContent = cssText;
-  (document.head || document.documentElement).appendChild(style);
   return true;
 }
 
-function removeDeclutterStyle(styleId) {
-  const existing = document.getElementById(styleId);
-  if (existing) existing.remove();
+async function preparePageForFullCapture(normalizeStyleId, normalizeCss, declutterStyleId, declutterCss) {
+  const savedScrollX = window.scrollX || document.documentElement.scrollLeft || 0;
+  const savedScrollY = window.scrollY || document.documentElement.scrollTop || 0;
+
+  // 1. Trigger lazy images eagerly before scrolling
+  const imgs = Array.from(document.querySelectorAll('img'));
+  for (const img of imgs) {
+    if (img.loading === 'lazy') {
+      img.setAttribute('data-rmfc-orig-loading', 'lazy');
+      img.loading = 'eager';
+    }
+  }
+
+  // 2. Detect viewport-locked / scrollable app containers before unclipping
+  const vh = Math.max(window.innerHeight || 800, 400);
+  const vw = Math.max(window.innerWidth || 800, 320);
+  const skipTags = new Set(['TEXTAREA', 'SELECT', 'INPUT', 'OPTION', 'CODE', 'PRE', 'SCRIPT', 'STYLE']);
+  const scrollContainers = [];
+
+  const allEls = document.body ? Array.from(document.body.querySelectorAll('*')) : [];
+  for (const el of allEls) {
+    if (!el || skipTags.has(el.tagName)) continue;
+    const cs = window.getComputedStyle(el);
+    if (!cs || cs.display === 'none' || cs.visibility === 'hidden') continue;
+
+    // Neutralize sticky bars and small fixed toolbars so they don't repeat over every PDF page
+    if (cs.position === 'sticky') {
+      el.setAttribute('data-rmfc-unclip-pos', '1');
+    } else if (cs.position === 'fixed') {
+      const rect = el.getBoundingClientRect();
+      if (rect.height > 0 && rect.height <= vh * 0.3) {
+        el.setAttribute('data-rmfc-unclip-pos', '1');
+      }
+    }
+
+    const overflowY = cs.overflowY || cs.overflow;
+    const isScrollableOverflow =
+      overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'hidden' || overflowY === 'clip';
+    if (
+      isScrollableOverflow &&
+      el.clientHeight >= 120 &&
+      el.scrollHeight > el.clientHeight + 48
+    ) {
+      const rect = el.getBoundingClientRect();
+      // Only unlock substantial content containers (not tiny widgets/tooltips)
+      if (rect.width >= vw * 0.25 || el.scrollHeight > vh * 0.75) {
+        scrollContainers.push(el);
+        let cur = el;
+        while (cur && cur !== document.documentElement) {
+          cur.setAttribute('data-rmfc-unclip', '1');
+          const curCs = window.getComputedStyle(cur);
+          if (curCs) {
+            if (curCs.position === 'fixed' || curCs.position === 'absolute') {
+              const curRect = cur.getBoundingClientRect();
+              if (curRect.height >= vh * 0.4 && curRect.width >= vw * 0.35) {
+                cur.setAttribute('data-rmfc-unclip-pos', '1');
+              }
+            }
+            const isColumnFlex =
+              (curCs.display === 'flex' || curCs.display === 'inline-flex') &&
+              curCs.flexDirection.startsWith('column');
+            const isSingleColGrid =
+              (curCs.display === 'grid' || curCs.display === 'inline-grid') &&
+              curCs.gridTemplateColumns.trim().split(/\s+/).length <= 1;
+            if (isColumnFlex || isSingleColGrid) {
+              cur.setAttribute('data-rmfc-unclip-flex', '1');
+            }
+          }
+          cur = cur.parentElement;
+        }
+      }
+    }
+  }
+
+  // 3. Inject full-page normalization (and optional declutter) CSS
+  const addStyle = (id, css) => {
+    let el = document.getElementById(id);
+    if (!el) {
+      el = document.createElement('style');
+      el.id = id;
+      (document.head || document.documentElement).appendChild(el);
+    }
+    el.textContent = css;
+  };
+  addStyle(normalizeStyleId, normalizeCss);
+  if (declutterStyleId && declutterCss) {
+    addStyle(declutterStyleId, declutterCss);
+  }
+
+  // 4. Reset scroll offsets and sweep down the full page so IntersectionObservers & lazy blocks render
+  for (const sc of scrollContainers) {
+    try {
+      sc.scrollTop = 0;
+      sc.scrollLeft = 0;
+    } catch {}
+  }
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const totalHeight = Math.max(
+    document.documentElement.scrollHeight || 0,
+    document.body ? document.body.scrollHeight : 0,
+  );
+  if (totalHeight > vh * 1.2) {
+    const step = Math.max(vh, Math.ceil(totalHeight / 28));
+    let stepsDone = 0;
+    for (let y = 0; y < totalHeight && stepsDone < 32; y += step) {
+      window.scrollTo({ left: 0, top: y, behavior: 'instant' });
+      stepsDone += 1;
+      await sleep(25);
+    }
+  }
+  window.scrollTo({ left: 0, top: 0, behavior: 'instant' });
+
+  // 5. Wait briefly for newly triggered images to finish loading (bounded to 1.2s)
+  const pendingImgs = Array.from(document.querySelectorAll('img')).filter(
+    (img) => img.src && !img.complete,
+  );
+  if (pendingImgs.length > 0) {
+    await Promise.race([
+      Promise.all(
+        pendingImgs.slice(0, 40).map(
+          (img) =>
+            new Promise((resolve) => {
+              img.addEventListener('load', resolve, { once: true });
+              img.addEventListener('error', resolve, { once: true });
+            }),
+        ),
+      ),
+      sleep(1200),
+    ]);
+  }
+
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  return { savedScrollX, savedScrollY };
+}
+
+async function waitTwoFrames() {
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   return true;
 }
+
+function measureVisibleContentBounds() {
+  window.scrollTo(0, 0);
+  const scrollX = window.scrollX || 0;
+  let minLeft = Infinity;
+  let maxRight = -Infinity;
+  let measuredCount = 0;
+
+  const isVisibleElement = (el) => {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    const cs = window.getComputedStyle(el);
+    if (!cs) return false;
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) {
+      return false;
+    }
+    if (cs.clip === 'rect(0px, 0px, 0px, 0px)' || cs.clipPath === 'inset(50%)') {
+      return false;
+    }
+    return true;
+  };
+
+  const recordRect = (rect) => {
+    if (!rect || rect.width < 2 || rect.height < 2) return;
+    // Ignore screen-reader-only 1px/2px boxes or elements intentionally hidden far off-screen
+    if (rect.width <= 2 && rect.height <= 2) return;
+    const left = rect.left + scrollX;
+    const right = rect.right + scrollX;
+    if (right <= 0 || left < -500) return;
+    if (left < minLeft) minLeft = left;
+    if (right > maxRight) maxRight = right;
+    measuredCount += 1;
+  };
+
+  // Measure visible text nodes across the entire document
+  if (document.body) {
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    let node;
+    let inspectedText = 0;
+    while ((node = walker.nextNode()) && inspectedText < 2500) {
+      if (!node.nodeValue || !node.nodeValue.trim()) continue;
+      const parent = node.parentElement;
+      if (!parent || parent.tagName === 'SCRIPT' || parent.tagName === 'STYLE' || parent.tagName === 'NOSCRIPT') {
+        continue;
+      }
+      if (!isVisibleElement(parent)) continue;
+      inspectedText += 1;
+      try {
+        range.selectNodeContents(node);
+        const rects = range.getClientRects();
+        for (let i = 0; i < rects.length && i < 6; i += 1) {
+          recordRect(rects[i]);
+        }
+      } catch {}
+    }
+
+    // Measure visible media, diagrams, tables, code blocks, and embeds
+    const mediaEls = document.body.querySelectorAll('img, svg, table, pre, canvas, video, figure, blockquote');
+    const maxMedia = Math.min(mediaEls.length, 600);
+    for (let i = 0; i < maxMedia; i += 1) {
+      const el = mediaEls[i];
+      if (!isVisibleElement(el)) continue;
+      recordRect(el.getBoundingClientRect());
+    }
+  }
+
+  const scrollWidth = Math.max(
+    document.documentElement ? document.documentElement.scrollWidth : 0,
+    document.body ? document.body.scrollWidth : 0,
+  );
+  const scrollHeight = Math.max(
+    document.documentElement ? document.documentElement.scrollHeight : 0,
+    document.body ? document.body.scrollHeight : 0,
+  );
+
+  return {
+    hasMeasuredContent: measuredCount > 0 && Number.isFinite(minLeft) && Number.isFinite(maxRight) && maxRight > minLeft,
+    minLeft: Number.isFinite(minLeft) ? minLeft : 0,
+    maxRight: Number.isFinite(maxRight) ? maxRight : scrollWidth,
+    scrollWidth,
+    scrollHeight,
+    measuredCount,
+  };
+}
+
+function restorePageAfterCapture(styleIds, savedScrollX, savedScrollY) {
+  for (const id of styleIds) {
+    const el = document.getElementById(id);
+    if (el) el.remove();
+  }
+
+  for (const attr of ['data-rmfc-unclip', 'data-rmfc-unclip-pos', 'data-rmfc-unclip-flex']) {
+    const els = document.querySelectorAll(`[${attr}]`);
+    for (const el of els) {
+      el.removeAttribute(attr);
+    }
+  }
+
+  const lazyImgs = document.querySelectorAll('img[data-rmfc-orig-loading="lazy"]');
+  for (const img of lazyImgs) {
+    img.loading = 'lazy';
+    img.removeAttribute('data-rmfc-orig-loading');
+  }
+
+  if (typeof savedScrollX === 'number' && typeof savedScrollY === 'number') {
+    window.scrollTo(savedScrollX, savedScrollY);
+  }
+  return true;
+}
+
+/* ---------------- CDP Stream Reader ---------------- */
+
+async function readPdfFromPrintResult(debuggee, result) {
+  if (result && result.stream) {
+    const handle = result.stream;
+    const chunks = [];
+    const textEncoder = new TextEncoder();
+    try {
+      while (true) {
+        const chunkRes = await chrome.debugger.sendCommand(debuggee, 'IO.read', {
+          handle,
+          size: 1024 * 1024,
+        });
+        if (chunkRes && chunkRes.data) {
+          if (chunkRes.base64Encoded) {
+            chunks.push(base64ToUint8Array(chunkRes.data));
+          } else {
+            chunks.push(textEncoder.encode(chunkRes.data));
+          }
+        }
+        if (!chunkRes || chunkRes.eof) break;
+      }
+    } finally {
+      try {
+        await chrome.debugger.sendCommand(debuggee, 'IO.close', { handle });
+      } catch {}
+    }
+    const pdfBytes = concatUint8Arrays(chunks);
+    if (pdfBytes.byteLength === 0) {
+      throw new Error('Chrome returned an empty streamed PDF from Page.printToPDF.');
+    }
+    return pdfBytes;
+  }
+
+  if (result && result.data) {
+    return base64ToUint8Array(result.data);
+  }
+
+  throw new Error('Chrome returned an empty PDF document from Page.printToPDF.');
+}
+
+/* ---------------- Main Capture Pipeline ---------------- */
 
 const activeJobTabs = new Set();
 
@@ -80,58 +431,162 @@ async function publishStatus(status) {
   }
 }
 
-async function captureActiveTabPdf(tabId, options) {
+async function captureActiveTabPdf(tabId, options = {}) {
   const debuggee = { tabId };
   let attached = false;
-  let declutterApplied = false;
   let mediaEmulated = false;
+  let metricsOverridden = false;
+  let pagePrepared = false;
+  let savedScroll = { savedScrollX: 0, savedScrollY: 0 };
+
+  const dims = getPrintableDimensions(options);
+  const effectiveMedia = options.mediaMode === 'screen' ? 'screen' : 'print';
 
   try {
-    // 1. Attach chrome.debugger using CDP 1.3
+    // 1. Attach chrome.debugger using CDP 1.3 & enable Page domain
     await chrome.debugger.attach(debuggee, CDP_PROTOCOL_VERSION);
     attached = true;
-
-    // 2. Enable Page domain
     await chrome.debugger.sendCommand(debuggee, 'Page.enable');
 
-    // 3. Apply optional secondary overrides only when explicitly enabled
-    if (options.mediaMode && options.mediaMode !== 'default') {
-      await chrome.debugger.sendCommand(debuggee, 'Emulation.setEmulatedMedia', {
-        media: options.mediaMode,
-      });
-      mediaEmulated = true;
+    // 2. Apply print/screen media emulation BEFORE measuring so measurement matches exact print CSS
+    await chrome.debugger.sendCommand(debuggee, 'Emulation.setEmulatedMedia', {
+      media: effectiveMedia,
+    });
+    mediaEmulated = true;
+
+    // 3. Normalize viewport to exact printable width & 1.0 DPR so responsive layouts reflow cleanly
+    await chrome.debugger.sendCommand(debuggee, 'Emulation.setDeviceMetricsOverride', {
+      width: dims.printableWidthPx,
+      height: 1000,
+      deviceScaleFactor: 1,
+      mobile: false,
+      screenWidth: dims.printableWidthPx,
+      screenHeight: 1000,
+    });
+    metricsOverridden = true;
+
+    // 4. Unclip full-page scroll containers, sweep lazy content, and normalize layout
+    let layout = {
+      scale: 1,
+      effectiveLayoutWidth: dims.printableWidthPx,
+      shiftX: 0,
+      contentWidth: dims.printableWidthPx,
+    };
+
+    if (chrome.scripting) {
+      try {
+        const prepResults = await chrome.scripting.executeScript({
+          target: { tabId },
+          func: preparePageForFullCapture,
+          args: [
+            NORMALIZE_STYLE_ID,
+            buildNormalizeCss(dims.margin),
+            options.declutter ? DECLUTTER_STYLE_ID : '',
+            options.declutter ? DECLUTTER_CSS : '',
+          ],
+        });
+        pagePrepared = true;
+        if (prepResults && prepResults[0] && prepResults[0].result) {
+          savedScroll = prepResults[0].result;
+        }
+
+        // 5. Measure actual full-page visible content bounds (not just viewport!)
+        const m1 = await chrome.scripting.executeScript({
+          target: { tabId },
+          func: measureVisibleContentBounds,
+        });
+        const bounds1 = m1 && m1[0] ? m1[0].result : null;
+        layout = computeCenteredPrintLayout(bounds1, dims.printableWidthPx);
+
+        // 6. If wide non-responsive content requires scaling, widen viewport to effectiveLayoutWidth & re-measure
+        if (layout.scale < 1 && layout.effectiveLayoutWidth > dims.printableWidthPx) {
+          await chrome.debugger.sendCommand(debuggee, 'Emulation.setDeviceMetricsOverride', {
+            width: layout.effectiveLayoutWidth,
+            height: 1000,
+            deviceScaleFactor: 1,
+            mobile: false,
+            screenWidth: layout.effectiveLayoutWidth,
+            screenHeight: 1000,
+          });
+          await chrome.scripting.executeScript({
+            target: { tabId },
+            func: waitTwoFrames,
+          });
+
+          const m2 = await chrome.scripting.executeScript({
+            target: { tabId },
+            func: measureVisibleContentBounds,
+          });
+          const bounds2 = m2 && m2[0] ? m2[0].result : null;
+          const layout2 = computeCenteredPrintLayout(bounds2, dims.printableWidthPx);
+          layout = {
+            scale: Math.min(layout.scale, layout2.scale),
+            effectiveLayoutWidth: Math.max(layout.effectiveLayoutWidth, layout2.effectiveLayoutWidth),
+            shiftX: layout2.shiftX,
+            contentWidth: layout2.contentWidth,
+          };
+        }
+
+        // 7. Apply pagination-safe horizontal centering offset if content is shifted off-center
+        if (layout.shiftX !== 0) {
+          await chrome.scripting.executeScript({
+            target: { tabId },
+            func: injectStyleTag,
+            args: [
+              CENTER_STYLE_ID,
+              `body { position: relative !important; left: ${layout.shiftX}px !important; }`,
+            ],
+          });
+          await chrome.scripting.executeScript({
+            target: { tabId },
+            func: waitTwoFrames,
+          });
+        }
+      } catch {
+        // If scripting is restricted on an unusual frame, still proceed cleanly with CDP metrics & printToPDF
+      }
     }
 
-    if (options.declutter && chrome.scripting) {
-      await chrome.scripting.executeScript({
-        target: { tabId },
-        func: injectDeclutterStyle,
-        args: [DECLUTTER_STYLE_ID, DECLUTTER_CSS],
-      });
-      declutterApplied = true;
+    // 8. Clear device metrics override before printing so Blink uses its native unlimited multi-page print layout
+    if (metricsOverridden) {
+      try {
+        await chrome.debugger.sendCommand(debuggee, 'Emulation.clearDeviceMetricsOverride');
+      } catch {}
+      metricsOverridden = false;
     }
 
-    // 4. Generate PDF via Page.printToPDF
-    const printParams = buildPrintToPdfParams(options);
+    // 9. Generate unlimited-page centered & scaled PDF via Page.printToPDF (streamed to avoid IPC size caps)
+    const printParams = buildPrintToPdfParams({
+      ...options,
+      scale: layout.scale,
+      transferMode: 'ReturnAsStream',
+    });
     const result = await chrome.debugger.sendCommand(debuggee, 'Page.printToPDF', printParams);
-
-    if (!result || !result.data) {
-      throw new Error('Chrome returned an empty PDF document from Page.printToPDF.');
-    }
+    const pdfBytes = await readPdfFromPrintResult(debuggee, result);
 
     return {
-      pdfBytes: base64ToUint8Array(result.data),
+      pdfBytes,
       debuggerDetached: true,
     };
   } finally {
-    // Always restore optional page overrides
-    if (declutterApplied && chrome.scripting) {
+    // Always restore injected styles, unclipped attributes, lazy attributes, and scroll position
+    if (pagePrepared && chrome.scripting) {
       try {
         await chrome.scripting.executeScript({
           target: { tabId },
-          func: removeDeclutterStyle,
-          args: [DECLUTTER_STYLE_ID],
+          func: restorePageAfterCapture,
+          args: [
+            [NORMALIZE_STYLE_ID, CENTER_STYLE_ID, DECLUTTER_STYLE_ID],
+            savedScroll.savedScrollX,
+            savedScroll.savedScrollY,
+          ],
         });
+      } catch {}
+    }
+
+    if (attached && metricsOverridden) {
+      try {
+        await chrome.debugger.sendCommand(debuggee, 'Emulation.clearDeviceMetricsOverride');
       } catch {}
     }
 
@@ -231,7 +686,7 @@ async function handlePushPdfRequest(payload) {
       tabId: payload.tabId,
       filename: safeFilename,
       folder: normalizedFolder,
-      message: 'Capturing PDF...',
+      message: 'Capturing full webpage PDF...',
       updatedAt: Date.now(),
     });
 

@@ -154,7 +154,9 @@ export async function captureTabPdf(
       "Page.printToPDF",
       {
         printBackground: true,
-        preferCSSPageSize: true,
+        preferCSSPageSize: false,
+        pageRanges: "",
+        scale: 1,
         marginTop: 0.4,
         marginBottom: 0.4,
         marginLeft: 0.4,

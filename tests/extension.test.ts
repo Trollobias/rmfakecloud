@@ -527,6 +527,92 @@ test("pre-configured Chrome extension ZIP download includes manifest, PNG icons,
       const cookieDefaults = JSON.parse(cookieMatch[1]) as { authMode: string; authToken: string };
       assert.equal(cookieDefaults.authMode, "cookie");
       assert.equal(cookieDefaults.authToken, "");
+      assert.equal(manifest.version, "1.1.0");
+      assert.match(entries.get("background.js")!.toString("utf8"), /preparePageForFullCapture/);
+      assert.match(entries.get("background.js")!.toString("utf8"), /IO\.read/);
     }
   );
 });
+
+test("Chrome extension print layout centers shifted views, auto-scales wide sites, and enforces unlimited streamed pages", async () => {
+  const shared = (await import("../chrome-extension/shared.js")) as {
+    getPrintableDimensions: (opts?: Record<string, unknown>) => {
+      paperWidth: number;
+      paperHeight: number;
+      landscape: boolean;
+      margin: number;
+      printableWidthPx: number;
+      printableHeightPx: number;
+    };
+    computeCenteredPrintLayout: (
+      bounds: { hasMeasuredContent: boolean; minLeft: number; maxRight: number; scrollWidth: number },
+      printableWidthPx: number
+    ) => { scale: number; effectiveLayoutWidth: number; shiftX: number; contentWidth: number };
+    buildPrintToPdfParams: (opts?: Record<string, unknown>) => Record<string, unknown>;
+    concatUint8Arrays: (chunks: Uint8Array[]) => Uint8Array;
+  };
+
+  // 1. Unlimited pages, ReturnAsStream, preferCSSPageSize disabled, symmetric margins
+  const a4Portrait = shared.buildPrintToPdfParams({ paperFormat: "a4", landscape: false });
+  assert.equal(a4Portrait.preferCSSPageSize, false);
+  assert.equal(a4Portrait.pageRanges, "");
+  assert.equal(a4Portrait.transferMode, "ReturnAsStream");
+  assert.equal(a4Portrait.marginLeft, a4Portrait.marginRight);
+  assert.equal(a4Portrait.marginTop, a4Portrait.marginBottom);
+
+  const a4Dims = shared.getPrintableDimensions({ paperFormat: "a4", landscape: false });
+  assert.equal(a4Dims.printableWidthPx, 717);
+  const a4LandscapeDims = shared.getPrintableDimensions({ paperFormat: "a4", landscape: true });
+  assert.equal(a4LandscapeDims.printableWidthPx, 1045);
+  const rmDims = shared.getPrintableDimensions({ paperFormat: "remarkable", landscape: false });
+  assert.equal(rmDims.margin, 0.3);
+  assert.equal(rmDims.printableWidthPx, 536);
+
+  // 2. Right-shifted page (e.g. hidden left sidebar leaving content at x=280..960) centers at scale 1
+  const rightShifted = shared.computeCenteredPrintLayout(
+    { hasMeasuredContent: true, minLeft: 280, maxRight: 960, scrollWidth: 980 },
+    717
+  );
+  assert.equal(rightShifted.scale, 1);
+  assert.equal(rightShifted.contentWidth, 680);
+  // Centered left should be ~18..19px -> shiftX ≈ 18.5 - 280 = -261
+  const centeredLeft = 280 + rightShifted.shiftX;
+  const centeredRight = 960 + rightShifted.shiftX;
+  assert.ok(Math.abs(centeredLeft - (717 - centeredRight)) <= 2);
+
+  // 3. Flush-left narrow article centers symmetrically
+  const narrowLeft = shared.computeCenteredPrintLayout(
+    { hasMeasuredContent: true, minLeft: 0, maxRight: 480, scrollWidth: 717 },
+    717
+  );
+  assert.equal(narrowLeft.scale, 1);
+  assert.equal(narrowLeft.shiftX, 119);
+
+  // 4. Wide desktop layout (1440px) scales down to fit printable width and centers
+  const wideDesktop = shared.computeCenteredPrintLayout(
+    { hasMeasuredContent: true, minLeft: 0, maxRight: 1440, scrollWidth: 1440 },
+    717
+  );
+  assert.ok(wideDesktop.scale < 0.51 && wideDesktop.scale >= 0.49);
+  assert.ok(1440 * wideDesktop.scale <= 717);
+
+  // 5. Wide AND shifted layout (x=300..1700) scales down AND pulls left into center
+  const wideShifted = shared.computeCenteredPrintLayout(
+    { hasMeasuredContent: true, minLeft: 300, maxRight: 1700, scrollWidth: 1700 },
+    717
+  );
+  assert.ok(wideShifted.scale < 0.52 && wideShifted.scale >= 0.5);
+  assert.ok(wideShifted.shiftX < -280);
+  const finalLeft = 300 + wideShifted.shiftX;
+  const finalRight = 1700 + wideShifted.shiftX;
+  assert.ok(finalLeft >= 0 && finalRight <= wideShifted.effectiveLayoutWidth);
+
+  // 6. Stream chunk concatenation preserves exact bytes
+  const merged = shared.concatUint8Arrays([
+    new Uint8Array([1, 2, 3]),
+    new Uint8Array([4, 5]),
+    new Uint8Array([6]),
+  ]);
+  assert.deepEqual(Array.from(merged), [1, 2, 3, 4, 5, 6]);
+});
+

@@ -57,7 +57,7 @@ const RESTRICTED_PROTOCOLS = [
 
 const RESTRICTED_HOSTS = ['chrome.google.com', 'chromewebstore.google.com'];
 
-const STALE_ACTIVE_JOB_MS = 120_000;
+const STALE_ACTIVE_JOB_MS = 300_000;
 
 /* ---------------- Storage Helpers ---------------- */
 
@@ -316,21 +316,84 @@ export function isCapturableUrl(url) {
 
 /* ---------------- CDP Print & Upload Helpers ---------------- */
 
-export function buildPrintToPdfParams(options) {
-  const dims = PAPER_DIMENSIONS_INCHES[options.paperFormat] || PAPER_DIMENSIONS_INCHES.a4;
+export function getPrintableDimensions(options = {}) {
+  const paperFormat = options.paperFormat || 'a4';
+  const dims = PAPER_DIMENSIONS_INCHES[paperFormat] || PAPER_DIMENSIONS_INCHES.a4;
+  const landscape = Boolean(options.landscape);
+  const margin = paperFormat === 'remarkable' ? 0.3 : 0.4;
+  const sheetWidth = landscape ? dims.height : dims.width;
+  const sheetHeight = landscape ? dims.width : dims.height;
+  const printableWidthPx = Math.max(200, Math.round((sheetWidth - margin * 2) * 96));
+  const printableHeightPx = Math.max(200, Math.round((sheetHeight - margin * 2) * 96));
+
   return {
-    landscape: Boolean(options.landscape),
-    displayHeaderFooter: false,
-    printBackground: options.printBackground !== false,
-    scale: 1,
     paperWidth: dims.width,
     paperHeight: dims.height,
-    marginTop: 0.4,
-    marginBottom: 0.4,
-    marginLeft: 0.4,
-    marginRight: 0.4,
-    preferCSSPageSize: options.paperFormat === 'a4' && !options.landscape,
-    transferMode: 'ReturnAsBase64',
+    landscape,
+    margin,
+    printableWidthPx,
+    printableHeightPx,
+  };
+}
+
+/**
+ * Computes the optimal CDP Page.printToPDF scale factor and horizontal centering
+ * offset so the measured full-page content fits cleanly inside the printable area
+ * without being clipped or shifted to one side.
+ */
+export function computeCenteredPrintLayout(bounds, printableWidthPx) {
+  const targetWidth = Math.max(200, Math.round(Number(printableWidthPx) || 717));
+  const hasMeasured = Boolean(bounds && bounds.hasMeasuredContent);
+
+  let minLeft = Number(bounds && bounds.minLeft);
+  let maxRight = Number(bounds && bounds.maxRight);
+  const scrollWidth = Math.max(0, Number(bounds && bounds.scrollWidth) || 0);
+
+  if (!hasMeasured || !Number.isFinite(minLeft) || !Number.isFinite(maxRight) || maxRight <= minLeft) {
+    minLeft = 0;
+    maxRight = scrollWidth > 0 ? scrollWidth : targetWidth;
+  }
+
+  const contentWidth = Math.max(1, maxRight - minLeft);
+  let scale = 1;
+  if (contentWidth > targetWidth) {
+    const rawScale = (targetWidth - 4) / contentWidth;
+    scale = Math.max(0.25, Math.min(1, Math.floor(rawScale * 1000) / 1000));
+  }
+
+  const effectiveLayoutWidth = Math.max(targetWidth, Math.floor(targetWidth / scale));
+  const targetLeft = Math.max(0, (effectiveLayoutWidth - contentWidth) / 2);
+  const rawShiftX = Math.round(targetLeft - minLeft);
+  const shiftX = Math.abs(rawShiftX) >= 4 ? rawShiftX : 0;
+
+  return {
+    scale,
+    effectiveLayoutWidth,
+    shiftX,
+    contentWidth: Math.round(contentWidth),
+  };
+}
+
+export function buildPrintToPdfParams(options = {}) {
+  const { paperWidth, paperHeight, landscape, margin } = getPrintableDimensions(options);
+  const rawScale =
+    typeof options.scale === 'number' && Number.isFinite(options.scale) ? options.scale : 1;
+  const scale = Math.max(0.25, Math.min(2, rawScale));
+
+  return {
+    landscape,
+    displayHeaderFooter: false,
+    printBackground: options.printBackground !== false,
+    scale,
+    paperWidth,
+    paperHeight,
+    marginTop: margin,
+    marginBottom: margin,
+    marginLeft: margin,
+    marginRight: margin,
+    pageRanges: '',
+    preferCSSPageSize: false,
+    transferMode: options.transferMode || 'ReturnAsStream',
   };
 }
 
@@ -341,6 +404,20 @@ export function base64ToUint8Array(base64) {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
+}
+
+export function concatUint8Arrays(chunks) {
+  let total = 0;
+  for (const chunk of chunks) {
+    total += chunk.byteLength;
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
 }
 
 export function buildEndpointUrl(baseUrl, uploadPath) {
@@ -422,7 +499,7 @@ export async function uploadPdfToRmfakecloud({
   pdfBytes,
   filename,
   folder,
-  timeoutMs = 45_000,
+  timeoutMs = 120_000,
 }) {
   const endpointUrl = buildEndpointUrl(settings.baseUrl, settings.uploadPath);
   const safeName = filename.toLowerCase().endsWith('.pdf') ? filename : `${filename}.pdf`;
