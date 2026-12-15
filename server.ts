@@ -16,6 +16,7 @@ import {
   type PersistentStore,
 } from "./server/storage";
 import { runLegacyImport } from "./server/legacyImporter";
+import { buildZipBuffer, readZipEntries } from "./server/zip";
 import type {
   DocRecord,
   IntegrationRecord,
@@ -233,6 +234,155 @@ function sanitizeDownloadFilename(name: string, ext: string): { ascii: string; u
   return {
     ascii: `${asciiBase}.${ext}`,
     utf8: encodeURIComponent(`${safeBase}.${ext}`),
+  };
+}
+
+function sanitizeZipSegment(raw: string, fallback = "item"): string {
+  const cleaned = raw
+    .replace(/[\0\x00-\x1f\x7f"\\/:*?<>|]+/g, "_")
+    .trim()
+    .slice(0, 120);
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    return fallback;
+  }
+  return cleaned;
+}
+
+function dedupeZipPath(rawPath: string, usedLower: Set<string>): string {
+  const clean = rawPath.replace(/^\/+/, "");
+  if (!usedLower.has(clean.toLowerCase())) {
+    usedLower.add(clean.toLowerCase());
+    return clean;
+  }
+  const dir = path.posix.dirname(clean);
+  const base = path.posix.basename(clean);
+  const dotIdx = base.lastIndexOf(".");
+  const stem = dotIdx > 0 ? base.slice(0, dotIdx) : base;
+  const ext = dotIdx > 0 ? base.slice(dotIdx) : "";
+  for (let i = 1; i < 10000; i += 1) {
+    const candidateName = `${stem} (${i})${ext}`;
+    const candidatePath = dir === "." ? candidateName : `${dir}/${candidateName}`;
+    if (!usedLower.has(candidatePath.toLowerCase())) {
+      usedLower.add(candidatePath.toLowerCase());
+      return candidatePath;
+    }
+  }
+  const fallbackName = `${stem}-${crypto.randomUUID().slice(0, 8)}${ext}`;
+  const fallbackPath = dir === "." ? fallbackName : `${dir}/${fallbackName}`;
+  usedLower.add(fallbackPath.toLowerCase());
+  return fallbackPath;
+}
+
+function validateRelativeUploadPath(
+  rawPath: string,
+  options: { isFolderOnly?: boolean } = {}
+): { ok: true; folderSegments: string[]; fileName: string } | { ok: false; error: string } {
+  if (typeof rawPath !== "string" || !rawPath.trim()) {
+    return { ok: false, error: "Relative path is required." };
+  }
+  if (/[\0\x00-\x1f\x7f]/.test(rawPath) || rawPath.includes("\\")) {
+    return { ok: false, error: "Path contains invalid characters or backslashes." };
+  }
+  if (rawPath.startsWith("/")) {
+    return { ok: false, error: "Absolute paths are not permitted." };
+  }
+  const rawSegments = rawPath.split("/").filter((s) => s.length > 0);
+  if (rawSegments.length === 0) {
+    return { ok: false, error: "Relative path cannot be empty." };
+  }
+  for (const seg of rawSegments) {
+    if (seg === "." || seg === ".." || seg.includes("..")) {
+      return { ok: false, error: "Path traversal segments are not permitted." };
+    }
+  }
+  if (options.isFolderOnly) {
+    if (rawSegments.length > MAX_FOLDER_DEPTH) {
+      return { ok: false, error: `Folder nesting exceeds maximum depth of ${MAX_FOLDER_DEPTH}.` };
+    }
+    const cleanFolders: string[] = [];
+    for (const seg of rawSegments) {
+      const check = validateSafeEntryName(seg, "Folder name");
+      if (!check.ok) return { ok: false, error: check.error };
+      cleanFolders.push(check.value);
+    }
+    return { ok: true, folderSegments: cleanFolders, fileName: "" };
+  }
+
+  const folderRaw = rawSegments.slice(0, -1);
+  const fileNameRaw = rawSegments[rawSegments.length - 1];
+  if (folderRaw.length > MAX_FOLDER_DEPTH) {
+    return { ok: false, error: `Folder nesting exceeds maximum depth of ${MAX_FOLDER_DEPTH}.` };
+  }
+  const cleanFolders: string[] = [];
+  for (const seg of folderRaw) {
+    const check = validateSafeEntryName(seg, "Folder name");
+    if (!check.ok) return { ok: false, error: check.error };
+    cleanFolders.push(check.value);
+  }
+  return { ok: true, folderSegments: cleanFolders, fileName: fileNameRaw.trim() };
+}
+
+function resolvePdfExportBuffer(doc: DocRecord): {
+  ok: boolean;
+  buffer?: Buffer;
+  warning?: string;
+  reason?: string;
+} {
+  if (doc.type === "pdf") {
+    const buf =
+      doc.content ||
+      createSamplePdf(doc.name, [
+        `Document ID: ${doc.id}`,
+        `Type: ${doc.type || "document"}`,
+      ]);
+    return { ok: true, buffer: buf };
+  }
+  if (doc.type === "epub") {
+    return {
+      ok: false,
+      reason: `EPUB "${doc.name}" cannot be converted to PDF. Choose "All as they are" to download the .epub file.`,
+    };
+  }
+  if (doc.type === "notebook") {
+    if (doc.content && doc.content.length >= 22) {
+      try {
+        const entries = readZipEntries(doc.content);
+        let pdfEntryBuf: Buffer | null = null;
+        let hasRmPages = false;
+        for (const [entryName, entryBuf] of entries.entries()) {
+          const lower = entryName.toLowerCase();
+          if (lower.endsWith(".rm")) {
+            hasRmPages = true;
+          }
+          if (
+            lower.endsWith(".pdf") &&
+            entryBuf.length >= 5 &&
+            entryBuf.subarray(0, 5).toString("ascii") === "%PDF-"
+          ) {
+            pdfEntryBuf = entryBuf;
+          }
+        }
+        if (pdfEntryBuf) {
+          return {
+            ok: true,
+            buffer: pdfEntryBuf,
+            warning: hasRmPages
+              ? `"${doc.name}" exported its underlying PDF (handwritten .rm annotations require "All as they are").`
+              : undefined,
+          };
+        }
+      } catch {
+        // corrupt archive
+      }
+    }
+    return {
+      ok: false,
+      reason: `Handwritten notebook "${doc.name}" cannot be converted to PDF. Choose "All as they are" to download the .rmdoc file.`,
+    };
+  }
+  return {
+    ok: false,
+    reason: `"${doc.name}" (${doc.type || "unknown"}) cannot be converted to PDF.`,
   };
 }
 
@@ -1108,6 +1258,10 @@ export function createApp(options: ServerOptions = {}) {
           "Access-Control-Allow-Methods",
           "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
         );
+        res.setHeader(
+          "Access-Control-Expose-Headers",
+          "Content-Disposition, X-RMFC-Export-Filename, X-RMFC-Export-Warnings"
+        );
       } else if (req.method === "OPTIONS") {
         res.sendStatus(403);
         return;
@@ -1123,6 +1277,11 @@ export function createApp(options: ServerOptions = {}) {
   const upload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 100 * 1024 * 1024, files: 20 },
+  });
+
+  const folderUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 100 * 1024 * 1024, files: 500 },
   });
 
   // Authenticated connection probe on GET / for rmfakecloud PDF Pusher
@@ -1839,6 +1998,921 @@ export function createApp(options: ServerOptions = {}) {
     persistDoc(doc, false);
     res.sendStatus(200);
   });
+
+  function findNonCollidingEntryName(
+    userId: string,
+    parentId: string,
+    baseName: string,
+    isFolder: boolean,
+    extraTakenLower?: Set<string>
+  ): string {
+    const taken = new Set<string>(extraTakenLower || []);
+    for (const d of docs.values()) {
+      if (d.userId === userId && d.parentId === parentId && d.isFolder === isFolder) {
+        taken.add(d.name.toLowerCase());
+      }
+    }
+    if (!taken.has(baseName.toLowerCase())) {
+      return baseName;
+    }
+    for (let i = 1; i < 10000; i += 1) {
+      const candidate = `${baseName} (${i})`;
+      if (!taken.has(candidate.toLowerCase())) {
+        return candidate;
+      }
+    }
+    return `${baseName}-${crypto.randomUUID().slice(0, 6)}`;
+  }
+
+  function buildExportBundle(
+    userId: string,
+    rawIds: string[],
+    mode: "native" | "pdf"
+  ): {
+    ok: boolean;
+    error?: string;
+    isArchive: boolean;
+    archiveFilename: string;
+    singleFile?: {
+      filename: string;
+      contentType: string;
+      buffer: Buffer;
+    };
+    zipEntries: Array<{ name: string; data: Buffer }>;
+    fileCount: number;
+    folderCount: number;
+    totalBytes: number;
+    unsupported: Array<{ id: string; name: string; path: string; type: string; reason: string }>;
+    warnings: string[];
+  } {
+    const requestedDocs: DocRecord[] = [];
+    const seenRootIds = new Set<string>();
+    for (const rawId of rawIds) {
+      const id = String(rawId || "").trim();
+      if (!id || seenRootIds.has(id)) continue;
+      const doc = docs.get(id);
+      if (!doc || doc.userId !== userId) {
+        return {
+          ok: false,
+          error: "One or more selected items were not found.",
+          isArchive: false,
+          archiveFilename: "rmfakecloud-export.zip",
+          zipEntries: [],
+          fileCount: 0,
+          folderCount: 0,
+          totalBytes: 0,
+          unsupported: [],
+          warnings: [],
+        };
+      }
+      seenRootIds.add(id);
+      requestedDocs.push(doc);
+    }
+
+    if (requestedDocs.length === 0) {
+      return {
+        ok: false,
+        error: "Select at least one file or folder to download.",
+        isArchive: false,
+        archiveFilename: "rmfakecloud-export.zip",
+        zipEntries: [],
+        fileCount: 0,
+        folderCount: 0,
+        totalBytes: 0,
+        unsupported: [],
+        warnings: [],
+      };
+    }
+
+    const childrenByParent = new Map<string, DocRecord[]>();
+    for (const d of docs.values()) {
+      if (d.userId !== userId) continue;
+      const list = childrenByParent.get(d.parentId) || [];
+      list.push(d);
+      childrenByParent.set(d.parentId, list);
+    }
+    for (const list of childrenByParent.values()) {
+      list.sort((a, b) => {
+        if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+    }
+
+    // Single standalone file: deliver directly without wrapping in a zip
+    if (requestedDocs.length === 1 && !requestedDocs[0].isFolder) {
+      const doc = requestedDocs[0];
+      if (mode === "pdf") {
+        const pdfRes = resolvePdfExportBuffer(doc);
+        if (!pdfRes.ok || !pdfRes.buffer) {
+          return {
+            ok: false,
+            error: pdfRes.reason || `Cannot convert "${doc.name}" to PDF.`,
+            isArchive: false,
+            archiveFilename: `${sanitizeZipSegment(doc.name)}.pdf`,
+            zipEntries: [],
+            fileCount: 1,
+            folderCount: 0,
+            totalBytes: doc.size,
+            unsupported: [
+              {
+                id: doc.id,
+                name: doc.name,
+                path: doc.name,
+                type: doc.type || "unknown",
+                reason: pdfRes.reason || "Unsupported format for PDF conversion.",
+              },
+            ],
+            warnings: [],
+          };
+        }
+        const safeNames = sanitizeDownloadFilename(doc.name, "pdf");
+        return {
+          ok: true,
+          isArchive: false,
+          archiveFilename: safeNames.ascii,
+          singleFile: {
+            filename: `${sanitizeZipSegment(doc.name)}.pdf`,
+            contentType: "application/pdf",
+            buffer: pdfRes.buffer,
+          },
+          zipEntries: [],
+          fileCount: 1,
+          folderCount: 0,
+          totalBytes: pdfRes.buffer.length,
+          unsupported: [],
+          warnings: pdfRes.warning ? [pdfRes.warning] : [],
+        };
+      }
+
+      const ext = doc.type === "epub" ? "epub" : doc.type === "notebook" ? "rmdoc" : "pdf";
+      const contentType =
+        ext === "pdf"
+          ? "application/pdf"
+          : ext === "epub"
+            ? "application/epub+zip"
+            : "application/octet-stream";
+      const buf =
+        doc.content ||
+        createSamplePdf(doc.name, [
+          `Document ID: ${doc.id}`,
+          `Type: ${doc.type || "document"}`,
+        ]);
+      return {
+        ok: true,
+        isArchive: false,
+        archiveFilename: `${sanitizeZipSegment(doc.name)}.${ext}`,
+        singleFile: {
+          filename: `${sanitizeZipSegment(doc.name)}.${ext}`,
+          contentType,
+          buffer: buf,
+        },
+        zipEntries: [],
+        fileCount: 1,
+        folderCount: 0,
+        totalBytes: buf.length,
+        unsupported: [],
+        warnings: [],
+      };
+    }
+
+    const zipEntries: Array<{ name: string; data: Buffer }> = [];
+    const usedPaths = new Set<string>();
+    const visitedFolders = new Set<string>();
+    const unsupported: Array<{ id: string; name: string; path: string; type: string; reason: string }> = [];
+    const warnings: string[] = [];
+    let fileCount = 0;
+    let folderCount = 0;
+    let totalBytes = 0;
+
+    const visitNode = (node: DocRecord, prefixSegments: string[]) => {
+      if (node.isFolder) {
+        if (visitedFolders.has(node.id)) return;
+        visitedFolders.add(node.id);
+        folderCount += 1;
+
+        const safeFolderName = sanitizeZipSegment(node.name, "folder");
+        const nextPrefix = [...prefixSegments, safeFolderName];
+        const children = childrenByParent.get(node.id) || [];
+        if (children.length === 0) {
+          const dirPath = `${nextPrefix.join("/")}/`;
+          if (!usedPaths.has(dirPath.toLowerCase())) {
+            usedPaths.add(dirPath.toLowerCase());
+            zipEntries.push({ name: dirPath, data: Buffer.alloc(0) });
+          }
+          return;
+        }
+        for (const child of children) {
+          visitNode(child, nextPrefix);
+        }
+        return;
+      }
+
+      const safeBase = sanitizeZipSegment(node.name, "document");
+      const displayPath = [...prefixSegments, node.name].join("/");
+
+      if (mode === "pdf") {
+        const pdfRes = resolvePdfExportBuffer(node);
+        if (!pdfRes.ok || !pdfRes.buffer) {
+          unsupported.push({
+            id: node.id,
+            name: node.name,
+            path: displayPath,
+            type: node.type || "unknown",
+            reason: pdfRes.reason || "Cannot convert to PDF.",
+          });
+          return;
+        }
+        if (pdfRes.warning) {
+          warnings.push(pdfRes.warning);
+        }
+        const entryPath = dedupeZipPath(
+          [...prefixSegments, `${safeBase}.pdf`].join("/"),
+          usedPaths
+        );
+        zipEntries.push({ name: entryPath, data: pdfRes.buffer });
+        fileCount += 1;
+        totalBytes += pdfRes.buffer.length;
+        return;
+      }
+
+      const ext = node.type === "epub" ? "epub" : node.type === "notebook" ? "rmdoc" : "pdf";
+      const buf =
+        node.content ||
+        createSamplePdf(node.name, [
+          `Document ID: ${node.id}`,
+          `Type: ${node.type || "document"}`,
+        ]);
+      const entryPath = dedupeZipPath(
+        [...prefixSegments, `${safeBase}.${ext}`].join("/"),
+        usedPaths
+      );
+      zipEntries.push({ name: entryPath, data: buf });
+      fileCount += 1;
+      totalBytes += buf.length;
+    };
+
+    for (const rootItem of requestedDocs) {
+      visitNode(rootItem, []);
+    }
+
+    const archiveBase =
+      requestedDocs.length === 1 && requestedDocs[0].isFolder
+        ? sanitizeZipSegment(requestedDocs[0].name, "documents")
+        : mode === "pdf"
+          ? "rmfakecloud-pdf-export"
+          : "rmfakecloud-export";
+
+    return {
+      ok: true,
+      isArchive: true,
+      archiveFilename: `${archiveBase}.zip`,
+      zipEntries,
+      fileCount,
+      folderCount,
+      totalBytes,
+      unsupported,
+      warnings,
+    };
+  }
+
+  uiApi.post("/documents/export/preflight", (req: AuthedRequest, res) => {
+    const uid = req.currentUser!.id;
+    const rawIds = Array.isArray(req.body?.ids) ? req.body.ids.map(String) : [];
+    const mode = req.body?.mode === "pdf" ? "pdf" : "native";
+    if (rawIds.length === 0 || rawIds.length > 1000) {
+      res.status(400).json({ error: "Provide between 1 and 1000 item IDs." });
+      return;
+    }
+
+    const plan = buildExportBundle(uid, rawIds, mode);
+    if (!plan.ok && plan.unsupported.length === 0) {
+      res.status(404).json({ error: plan.error || "Items not found." });
+      return;
+    }
+
+    res.json({
+      ok: plan.ok && (plan.fileCount > 0 || plan.folderCount > 0),
+      isArchive: plan.isArchive,
+      archiveFilename: plan.archiveFilename,
+      fileCount: plan.fileCount,
+      folderCount: plan.folderCount,
+      totalBytes: plan.totalBytes,
+      unsupported: plan.unsupported,
+      warnings: plan.warnings,
+    });
+  });
+
+  uiApi.post("/documents/download", (req: AuthedRequest, res) => {
+    const uid = req.currentUser!.id;
+    const rawIds = Array.isArray(req.body?.ids) ? req.body.ids.map(String) : [];
+    const mode = req.body?.mode === "pdf" ? "pdf" : "native";
+    if (rawIds.length === 0 || rawIds.length > 1000) {
+      res.status(400).json({ error: "Provide between 1 and 1000 item IDs." });
+      return;
+    }
+
+    const plan = buildExportBundle(uid, rawIds, mode);
+    if (!plan.ok) {
+      const status = plan.unsupported.length > 0 ? 422 : 404;
+      res.status(status).json({
+        error: plan.error || "Export failed.",
+        unsupported: plan.unsupported,
+      });
+      return;
+    }
+
+    if (!plan.isArchive && plan.singleFile) {
+      const ext = path.posix.extname(plan.singleFile.filename).slice(1) || "pdf";
+      const stem = plan.singleFile.filename.slice(0, -(ext.length + 1)) || "document";
+      const safeNames = sanitizeDownloadFilename(stem, ext);
+      res.setHeader("Content-Type", plan.singleFile.contentType);
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="${safeNames.ascii}"; filename*=UTF-8''${safeNames.utf8}`
+      );
+      res.setHeader("X-RMFC-Export-Filename", safeNames.ascii);
+      if (plan.warnings.length > 0) {
+        res.setHeader(
+          "X-RMFC-Export-Warnings",
+          encodeURIComponent(JSON.stringify({ warnings: plan.warnings, unsupported: [] }))
+        );
+      }
+      res.send(plan.singleFile.buffer);
+      return;
+    }
+
+    if (mode === "pdf" && plan.fileCount === 0) {
+      res.status(422).json({
+        error: "None of the selected items could be exported as PDF.",
+        unsupported: plan.unsupported,
+      });
+      return;
+    }
+
+    const combinedEntries = [...plan.zipEntries];
+    if (plan.unsupported.length > 0 || plan.warnings.length > 0) {
+      const reportLines = [
+        "rmfakecloud Export Notes",
+        "========================",
+        "",
+        ...plan.warnings.map((w) => `Note: ${w}`),
+        ...(plan.unsupported.length > 0
+          ? [
+              "",
+              "Skipped items (not convertible to PDF):",
+              ...plan.unsupported.map((u) => `- ${u.path}: ${u.reason}`),
+            ]
+          : []),
+        "",
+      ];
+      combinedEntries.push({
+        name: "_export_notes.txt",
+        data: Buffer.from(reportLines.join("\n"), "utf8"),
+      });
+    }
+
+    const zipBuffer = buildZipBuffer(combinedEntries);
+    const zipStem = plan.archiveFilename.replace(/\.zip$/i, "");
+    const safeNames = sanitizeDownloadFilename(zipStem, "zip");
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${safeNames.ascii}"; filename*=UTF-8''${safeNames.utf8}`
+    );
+    res.setHeader("X-RMFC-Export-Filename", safeNames.ascii);
+    if (plan.unsupported.length > 0 || plan.warnings.length > 0) {
+      res.setHeader(
+        "X-RMFC-Export-Warnings",
+        encodeURIComponent(
+          JSON.stringify({
+            warnings: plan.warnings,
+            unsupported: plan.unsupported,
+          })
+        )
+      );
+    }
+    res.send(zipBuffer);
+  });
+
+  uiApi.post("/documents/upload/preflight", (req: AuthedRequest, res) => {
+    const uid = req.currentUser!.id;
+    const rawParent = String(req.body?.parentId ?? req.body?.parent ?? "").trim();
+    const targetParentId = rawParent === "root" ? "" : rawParent;
+    if (targetParentId === "trash") {
+      res.status(400).json({ error: "Cannot upload folders into Trash." });
+      return;
+    }
+    if (targetParentId !== "") {
+      const targetFolder = docs.get(targetParentId);
+      if (!targetFolder || targetFolder.userId !== uid || !targetFolder.isFolder) {
+        res.status(404).json({ error: "Destination folder was not found." });
+        return;
+      }
+    }
+
+    const folderPaths = Array.isArray(req.body?.folderPaths)
+      ? req.body.folderPaths.map(String)
+      : [];
+    const filePaths = Array.isArray(req.body?.filePaths)
+      ? req.body.filePaths.map(String)
+      : [];
+
+    const conflictingFolders: Array<{
+      path: string;
+      name: string;
+      existingId: string;
+      suggestedName: string;
+      isTopLevel: boolean;
+    }> = [];
+    const conflictingFiles: Array<{
+      path: string;
+      name: string;
+      existingId: string;
+      suggestedName: string;
+    }> = [];
+    const seenFolderConflictKeys = new Set<string>();
+
+    // Inspect folder segments along all provided paths
+    const allFolderChains: Array<{ rawPath: string; segments: string[] }> = [];
+    for (const fp of folderPaths) {
+      const check = validateRelativeUploadPath(fp, { isFolderOnly: true });
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      allFolderChains.push({ rawPath: fp, segments: check.folderSegments });
+    }
+    for (const filePath of filePaths) {
+      const check = validateRelativeUploadPath(filePath);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      if (check.folderSegments.length > 0) {
+        allFolderChains.push({
+          rawPath: check.folderSegments.join("/"),
+          segments: check.folderSegments,
+        });
+      }
+    }
+
+    for (const chain of allFolderChains) {
+      let currParent = targetParentId;
+      for (let i = 0; i < chain.segments.length; i += 1) {
+        const seg = chain.segments[i];
+        const existingFolder = Array.from(docs.values()).find(
+          (d) =>
+            d.userId === uid &&
+            d.isFolder &&
+            d.parentId === currParent &&
+            d.name.toLowerCase() === seg.toLowerCase()
+        );
+        if (!existingFolder) break;
+        const partialPath = chain.segments.slice(0, i + 1).join("/");
+        const key = `${currParent}:${seg.toLowerCase()}`;
+        if (!seenFolderConflictKeys.has(key)) {
+          seenFolderConflictKeys.add(key);
+          conflictingFolders.push({
+            path: partialPath,
+            name: seg,
+            existingId: existingFolder.id,
+            suggestedName: findNonCollidingEntryName(uid, currParent, seg, true),
+            isTopLevel: i === 0,
+          });
+        }
+        currParent = existingFolder.id;
+      }
+    }
+
+    for (const filePath of filePaths) {
+      const check = validateRelativeUploadPath(filePath);
+      if (!check.ok) continue;
+      let currParent = targetParentId;
+      let chainExists = true;
+      for (const seg of check.folderSegments) {
+        const existingFolder = Array.from(docs.values()).find(
+          (d) =>
+            d.userId === uid &&
+            d.isFolder &&
+            d.parentId === currParent &&
+            d.name.toLowerCase() === seg.toLowerCase()
+        );
+        if (!existingFolder) {
+          chainExists = false;
+          break;
+        }
+        currParent = existingFolder.id;
+      }
+      if (!chainExists) continue;
+
+      const ext = path.posix.extname(check.fileName).toLowerCase();
+      if (!ALLOWED_EXTENSIONS.has(ext)) continue;
+      const baseName = check.fileName.slice(0, -ext.length);
+      const existingDoc = Array.from(docs.values()).find(
+        (d) =>
+          d.userId === uid &&
+          !d.isFolder &&
+          d.parentId === currParent &&
+          d.name.toLowerCase() === baseName.toLowerCase()
+      );
+      if (existingDoc) {
+        conflictingFiles.push({
+          path: filePath,
+          name: baseName,
+          existingId: existingDoc.id,
+          suggestedName: findNonCollidingEntryName(uid, currParent, baseName, false),
+        });
+      }
+    }
+
+    res.json({
+      hasConflicts: conflictingFolders.length > 0 || conflictingFiles.length > 0,
+      conflictingFolders,
+      conflictingFiles,
+    });
+  });
+
+  uiApi.post(
+    "/documents/upload-folder",
+    folderUpload.array("file"),
+    (req: AuthedRequest, res) => {
+      const uid = req.currentUser!.id;
+      const rawParent = String(
+        req.body?.parentId ?? req.body?.parent ?? req.body?.folder ?? ""
+      ).trim();
+      const targetParentId = rawParent === "root" ? "" : rawParent;
+      if (targetParentId === "trash") {
+        res.status(400).json({ error: "Cannot upload folders into Trash." });
+        return;
+      }
+      if (targetParentId !== "") {
+        const targetFolder = docs.get(targetParentId);
+        if (!targetFolder || targetFolder.userId !== uid || !targetFolder.isFolder) {
+          res.status(404).json({ error: "Destination folder was not found." });
+          return;
+        }
+      }
+
+      const conflictStrategy =
+        req.body?.conflictStrategy === "rename"
+          ? "rename"
+          : req.body?.conflictStrategy === "merge"
+            ? "merge"
+            : "ask";
+      const fileConflictStrategy =
+        req.body?.fileConflictStrategy === "overwrite"
+          ? "overwrite"
+          : req.body?.fileConflictStrategy === "skip"
+            ? "skip"
+            : "rename";
+
+      const files = (req.files as Express.Multer.File[]) || [];
+      let parsedPaths: string[] = [];
+      let parsedEmptyDirs: string[] = [];
+      try {
+        if (typeof req.body?.paths === "string" && req.body.paths.trim()) {
+          const raw = JSON.parse(req.body.paths);
+          if (!Array.isArray(raw)) throw new Error("paths must be an array");
+          parsedPaths = raw.map(String);
+        } else if (Array.isArray(req.body?.paths)) {
+          parsedPaths = req.body.paths.map(String);
+        }
+        if (typeof req.body?.emptyDirs === "string" && req.body.emptyDirs.trim()) {
+          const rawDirs = JSON.parse(req.body.emptyDirs);
+          if (!Array.isArray(rawDirs)) throw new Error("emptyDirs must be an array");
+          parsedEmptyDirs = rawDirs.map(String);
+        } else if (Array.isArray(req.body?.emptyDirs)) {
+          parsedEmptyDirs = req.body.emptyDirs.map(String);
+        }
+      } catch {
+        res.status(400).json({ error: "Invalid paths or emptyDirs manifest." });
+        return;
+      }
+
+      if (files.length === 0 && parsedEmptyDirs.length === 0) {
+        res.status(400).json({ error: "No files or folders supplied in upload." });
+        return;
+      }
+      if (parsedPaths.length > 0 && parsedPaths.length !== files.length) {
+        res.status(400).json({ error: "Upload paths manifest length mismatch." });
+        return;
+      }
+
+      const uploadTags = normalizeTags([
+        ...normalizeTags(req.get("x-rmfc-tags")),
+        ...normalizeTags(req.body?.tags),
+      ]);
+
+      // Phase 1: Validate every single file and path BEFORE modifying any state or disk
+      interface ValidatedUploadFile {
+        folderSegments: string[];
+        baseName: string;
+        docType: "pdf" | "epub" | "notebook";
+        buffer: Buffer;
+        size: number;
+      }
+      const validatedFiles: ValidatedUploadFile[] = [];
+      for (let i = 0; i < files.length; i += 1) {
+        const file = files[i];
+        const relPath = parsedPaths.length > 0 ? parsedPaths[i] : String(file.originalname || "");
+        const pathCheck = validateRelativeUploadPath(relPath);
+        if (!pathCheck.ok) {
+          res.status(400).json({ error: pathCheck.error });
+          return;
+        }
+        const ext = path.posix.extname(pathCheck.fileName).toLowerCase();
+        if (!ALLOWED_EXTENSIONS.has(ext)) {
+          res.status(400).json({
+            error: `Unsupported file "${pathCheck.fileName}". Allowed extensions: .pdf, .epub, .rmdoc, .zip`,
+          });
+          return;
+        }
+        if (!validateUploadMagicBytes(ext, file.buffer)) {
+          res.status(400).json({
+            error: `File "${pathCheck.fileName}" content does not match its declared type.`,
+          });
+          return;
+        }
+        const rawBaseName = pathCheck.fileName.slice(0, -ext.length);
+        const nameCheck = validateSafeEntryName(rawBaseName, "Document name");
+        if (!nameCheck.ok) {
+          res.status(400).json({ error: nameCheck.error });
+          return;
+        }
+        const docType: "pdf" | "epub" | "notebook" =
+          ext === ".epub"
+            ? "epub"
+            : ext === ".rmdoc" || ext === ".zip"
+              ? "notebook"
+              : "pdf";
+
+        validatedFiles.push({
+          folderSegments: pathCheck.folderSegments,
+          baseName: nameCheck.value,
+          docType,
+          buffer: file.buffer,
+          size: file.size,
+        });
+      }
+
+      const validatedEmptyDirs: string[][] = [];
+      for (const dirPath of parsedEmptyDirs) {
+        const dirCheck = validateRelativeUploadPath(dirPath, { isFolderOnly: true });
+        if (!dirCheck.ok) {
+          res.status(400).json({ error: dirCheck.error });
+          return;
+        }
+        validatedEmptyDirs.push(dirCheck.folderSegments);
+      }
+
+      // Phase 2: Stage folders and documents with conflict strategy
+      const now = new Date().toISOString();
+      const stagedFolders: DocRecord[] = [];
+      const stagedNewDocs: DocRecord[] = [];
+      const stagedOverwrites: Array<{ prev: DocRecord; next: DocRecord }> = [];
+      const skippedFiles: string[] = [];
+
+      // Map of logical relative folder path (lower) -> resolved DocRecord folder ID
+      const logicalFolderIdMap = new Map<string, string>();
+      // Track folder names staged under each parentId so rename strategy avoids self-collisions
+      const stagedFolderNamesByParent = new Map<string, Set<string>>();
+      const stagedDocNamesByParent = new Map<string, Set<string>>();
+      // Track renamed top-level segments in rename mode so sibling files share the renamed root
+      const renamedSegmentMap = new Map<string, string>();
+
+      const getTakenFolders = (parentId: string): Set<string> => {
+        const set = stagedFolderNamesByParent.get(parentId) || new Set<string>();
+        stagedFolderNamesByParent.set(parentId, set);
+        return set;
+      };
+      const getTakenDocs = (parentId: string): Set<string> => {
+        const set = stagedDocNamesByParent.get(parentId) || new Set<string>();
+        stagedDocNamesByParent.set(parentId, set);
+        return set;
+      };
+
+      const ensureFolderChain = (segments: string[]): { ok: true; folderId: string } | { ok: false; error: string } => {
+        let currParent = targetParentId;
+        const resolvedSegs: string[] = [];
+
+        for (let i = 0; i < segments.length; i += 1) {
+          const origSeg = segments[i];
+          const logicalKey = [...segments.slice(0, i + 1)]
+            .map((s) => s.toLowerCase())
+            .join("/");
+
+          if (logicalFolderIdMap.has(logicalKey)) {
+            currParent = logicalFolderIdMap.get(logicalKey)!;
+            resolvedSegs.push(origSeg);
+            continue;
+          }
+
+          let effectiveSeg = renamedSegmentMap.get(logicalKey) || origSeg;
+          const existingFolder = Array.from(docs.values()).find(
+            (d) =>
+              d.userId === uid &&
+              d.isFolder &&
+              d.parentId === currParent &&
+              d.name.toLowerCase() === effectiveSeg.toLowerCase()
+          );
+
+          if (existingFolder) {
+            if (conflictStrategy === "ask") {
+              return {
+                ok: false,
+                error: `Folder "${effectiveSeg}" already exists in the destination.`,
+              };
+            }
+            if (conflictStrategy === "rename") {
+              effectiveSeg = findNonCollidingEntryName(
+                uid,
+                currParent,
+                effectiveSeg,
+                true,
+                getTakenFolders(currParent)
+              );
+              renamedSegmentMap.set(logicalKey, effectiveSeg);
+            } else {
+              // merge
+              logicalFolderIdMap.set(logicalKey, existingFolder.id);
+              currParent = existingFolder.id;
+              resolvedSegs.push(existingFolder.name);
+              continue;
+            }
+          }
+
+          const newFolderId = crypto.randomUUID();
+          const newFolder: DocRecord = {
+            id: newFolderId,
+            userId: uid,
+            name: effectiveSeg,
+            parentId: currParent,
+            isFolder: true,
+            type: "",
+            lastModified: now,
+            size: 0,
+            tags: [],
+          };
+          stagedFolders.push(newFolder);
+          getTakenFolders(currParent).add(effectiveSeg.toLowerCase());
+          logicalFolderIdMap.set(logicalKey, newFolderId);
+          currParent = newFolderId;
+          resolvedSegs.push(effectiveSeg);
+        }
+
+        return { ok: true, folderId: currParent };
+      };
+
+      for (const dirSegs of validatedEmptyDirs) {
+        const folderRes = ensureFolderChain(dirSegs);
+        if (!folderRes.ok) {
+          res.status(409).json({ error: folderRes.error });
+          return;
+        }
+      }
+
+      for (const item of validatedFiles) {
+        const folderRes = ensureFolderChain(item.folderSegments);
+        if (!folderRes.ok) {
+          res.status(409).json({ error: folderRes.error });
+          return;
+        }
+        const destFolderId = folderRes.folderId;
+        const takenDocs = getTakenDocs(destFolderId);
+
+        const existingDoc = Array.from(docs.values()).find(
+          (d) =>
+            d.userId === uid &&
+            !d.isFolder &&
+            d.parentId === destFolderId &&
+            d.name.toLowerCase() === item.baseName.toLowerCase()
+        );
+
+        let finalDocName = item.baseName;
+        if (existingDoc || takenDocs.has(item.baseName.toLowerCase())) {
+          if (conflictStrategy === "ask" && existingDoc) {
+            res.status(409).json({
+              error: `Document "${item.baseName}" already exists in the destination.`,
+              docId: existingDoc.id,
+            });
+            return;
+          }
+          if (existingDoc && fileConflictStrategy === "skip") {
+            skippedFiles.push(item.baseName);
+            continue;
+          }
+          if (existingDoc && fileConflictStrategy === "overwrite") {
+            const snapshot: DocRecord = {
+              ...existingDoc,
+              tags: [...existingDoc.tags],
+            };
+            const updated: DocRecord = {
+              ...existingDoc,
+              type: item.docType,
+              lastModified: now,
+              size: item.size,
+              content: item.buffer,
+              tags: uploadTags.length > 0 ? uploadTags : existingDoc.tags,
+            };
+            stagedOverwrites.push({ prev: snapshot, next: updated });
+            takenDocs.add(updated.name.toLowerCase());
+            continue;
+          }
+          // Default safe non-destructive rename
+          finalDocName = findNonCollidingEntryName(
+            uid,
+            destFolderId,
+            item.baseName,
+            false,
+            takenDocs
+          );
+        }
+
+        const newDoc: DocRecord = {
+          id: crypto.randomUUID(),
+          userId: uid,
+          name: finalDocName,
+          parentId: destFolderId,
+          isFolder: false,
+          type: item.docType,
+          lastModified: now,
+          size: item.size,
+          tags: uploadTags,
+          content: item.buffer,
+        };
+        takenDocs.add(finalDocName.toLowerCase());
+        stagedNewDocs.push(newDoc);
+      }
+
+      // Phase 3: Atomic persistence with rollback on failure
+      const committedNewIds: string[] = [];
+      const committedOverwritePrevs: DocRecord[] = [];
+      try {
+        for (const folderRec of stagedFolders) {
+          docs.set(folderRec.id, folderRec);
+          committedNewIds.push(folderRec.id);
+          store?.saveDocMetadataOnly(folderRec);
+        }
+        for (const docRec of stagedNewDocs) {
+          docs.set(docRec.id, docRec);
+          committedNewIds.push(docRec.id);
+          store?.saveDocBinaryAndMeta(docRec);
+        }
+        for (const ow of stagedOverwrites) {
+          committedOverwritePrevs.push(ow.prev);
+          docs.set(ow.next.id, ow.next);
+          store?.saveDocBinaryAndMeta(ow.next);
+        }
+        store?.saveDocsMeta(docs);
+      } catch (err) {
+        for (const id of committedNewIds) {
+          docs.delete(id);
+          removeDocFiles(id);
+        }
+        for (const prev of committedOverwritePrevs) {
+          docs.set(prev.id, prev);
+          try {
+            store?.saveDocBinaryAndMeta(prev);
+          } catch {
+            // best effort restore
+          }
+        }
+        try {
+          store?.saveDocsMeta(docs);
+        } catch {
+          // ignore
+        }
+        res.status(500).json({ error: "Failed to persist uploaded folder atomically." });
+        return;
+      }
+
+      res.status(201).json({
+        createdFolders: stagedFolders.map((f) => ({
+          id: f.id,
+          name: f.name,
+          parentId: f.parentId,
+        })),
+        createdFiles: [
+          ...stagedNewDocs.map((d) => ({
+            id: d.id,
+            name: d.name,
+            parentId: d.parentId,
+            type: d.type,
+            size: d.size,
+          })),
+          ...stagedOverwrites.map((o) => ({
+            id: o.next.id,
+            name: o.next.name,
+            parentId: o.next.parentId,
+            type: o.next.type,
+            size: o.next.size,
+          })),
+        ],
+        skippedFiles,
+        targetParentId,
+      });
+    }
+  );
 
   uiApi.delete("/documents/:docid", (req: AuthedRequest, res) => {
     const uid = req.currentUser!.id;

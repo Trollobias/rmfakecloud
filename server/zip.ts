@@ -124,6 +124,7 @@ export function buildZipBuffer(entries: Array<{ name: string; data: Buffer }>): 
 
   for (const entry of entries) {
     const cleanName = entry.name.replace(/^\/+/, "");
+    const isDirEntry = cleanName.endsWith("/") && entry.data.length === 0;
     const nameBuf = Buffer.from(cleanName, "utf8");
     const checksum = crc32(entry.data);
     const size = entry.data.length;
@@ -159,7 +160,7 @@ export function buildZipBuffer(entries: Array<{ name: string; data: Buffer }>): 
     cdHeader.writeUInt16LE(0, 32);
     cdHeader.writeUInt16LE(0, 34);
     cdHeader.writeUInt16LE(0, 36);
-    cdHeader.writeUInt32LE(0, 38);
+    cdHeader.writeUInt32LE(isDirEntry ? 0x10 : 0, 38);
     cdHeader.writeUInt32LE(offset, 42);
 
     centralParts.push(cdHeader, nameBuf);
