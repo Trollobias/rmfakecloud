@@ -547,6 +547,8 @@ export function runLegacyImport(ctx: LegacyImportContext): LegacyImportSummary {
       if (sha256Buffer(destBuf) !== sha256Buffer(rec.content)) {
         throw new Error("SHA-256 digest mismatch after atomic write");
       }
+      // Binary is now verified on disk; release RAM buffer so large migrations don't OOM
+      rec.content = undefined;
     }
   };
 

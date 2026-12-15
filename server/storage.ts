@@ -240,6 +240,8 @@ export interface PersistentStore {
   saveConfig: (config: PersistedServerConfig) => void;
   getDocBinaryPath: (docId: string) => string;
   getDocMetadataPath: (docId: string) => string;
+  readDocBinary: (docId: string) => Buffer | undefined;
+  hasDocBinary: (docId: string) => boolean;
   flushPending: () => Promise<void>;
 }
 
@@ -348,15 +350,15 @@ export function initPersistentStore(rawDataDir: string): PersistentStore {
     const storedDocs = readJsonSafe<SerializedDocMeta[]>(docsPath, []);
     for (const d of storedDocs) {
       if (!d || typeof d.id !== "string" || !d.id) continue;
-      let content: Buffer | undefined;
+      let diskSize = d.size || 0;
       if (!d.isFolder) {
         try {
           const binPath = getDocBinaryPath(d.id);
           if (fs.existsSync(binPath)) {
-            content = fs.readFileSync(binPath);
+            diskSize = fs.statSync(binPath).size;
           }
         } catch {
-          // ignore unreadable binary
+          // ignore unreadable binary stat
         }
       }
 
@@ -376,6 +378,8 @@ export function initPersistentStore(rawDataDir: string): PersistentStore {
         // ignore invalid companion metadata
       }
 
+      // Keep doc.content undefined on disk-backed stores; read on demand via readDocBinary()
+      // so large libraries (400+ PDFs/notebooks) never pin gigabytes of buffers in RAM.
       targets.docs.set(d.id, {
         id: d.id,
         userId: d.userId,
@@ -384,9 +388,8 @@ export function initPersistentStore(rawDataDir: string): PersistentStore {
         isFolder: Boolean(d.isFolder),
         type: d.type || (d.isFolder ? "" : "pdf"),
         lastModified: d.lastModified || new Date().toISOString(),
-        size: content ? content.length : d.size || 0,
+        size: diskSize,
         tags: syncedTags,
-        content,
       });
     }
 
@@ -407,6 +410,25 @@ export function initPersistentStore(rawDataDir: string): PersistentStore {
     return readJsonSafe<PersistedServerConfig>(configPath, {});
   }
 
+  function hasDocBinary(docId: string): boolean {
+    try {
+      const binPath = getDocBinaryPath(docId);
+      return fs.existsSync(binPath) && fs.statSync(binPath).isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  function readDocBinary(docId: string): Buffer | undefined {
+    try {
+      const binPath = getDocBinaryPath(docId);
+      if (!fs.existsSync(binPath)) return undefined;
+      return fs.readFileSync(binPath);
+    } catch {
+      return undefined;
+    }
+  }
+
   function serializeDocs(docs: Map<string, DocRecord>): SerializedDocMeta[] {
     return Array.from(docs.values()).map((d) => ({
       id: d.id,
@@ -418,7 +440,7 @@ export function initPersistentStore(rawDataDir: string): PersistentStore {
       lastModified: d.lastModified,
       size: d.size,
       tags: normalizeTags(d.tags),
-      hasFile: Boolean(d.content),
+      hasFile: !d.isFolder && (Boolean(d.content) || d.size > 0),
     }));
   }
 
@@ -487,6 +509,8 @@ export function initPersistentStore(rawDataDir: string): PersistentStore {
     saveConfig,
     getDocBinaryPath,
     getDocMetadataPath,
+    readDocBinary,
+    hasDocBinary,
     flushPending: () => writeChain,
   };
 }

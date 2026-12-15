@@ -27,6 +27,7 @@ import {
   sanitizeBlobId,
   signBlobUrlParams,
   verifyBlobUrlParams,
+  type StreamableBlob,
 } from "./server/sync15";
 import type {
   DocRecord,
@@ -396,7 +397,10 @@ function validateRelativeUploadPath(
   return { ok: true, folderSegments: cleanFolders, fileName: fileNameRaw.trim() };
 }
 
-function resolvePdfExportBuffer(doc: DocRecord): {
+function resolvePdfExportBuffer(
+  doc: DocRecord,
+  loadBinary: (doc: DocRecord, mode?: "native" | "rmdoc" | "pdf") => Buffer | undefined
+): {
   ok: boolean;
   buffer?: Buffer;
   warning?: string;
@@ -404,7 +408,7 @@ function resolvePdfExportBuffer(doc: DocRecord): {
 } {
   if (doc.type === "pdf") {
     const buf =
-      doc.content ||
+      loadBinary(doc, "pdf") ||
       createSamplePdf(doc.name, [
         `Document ID: ${doc.id}`,
         `Type: ${doc.type || "document"}`,
@@ -418,9 +422,10 @@ function resolvePdfExportBuffer(doc: DocRecord): {
     };
   }
   if (doc.type === "notebook") {
-    if (doc.content && doc.content.length >= 22) {
+    const rawContent = loadBinary(doc, "rmdoc") || loadBinary(doc, "native");
+    if (rawContent && rawContent.length >= 22) {
       try {
-        const entries = readZipEntries(doc.content);
+        const entries = readZipEntries(rawContent);
         let pdfEntryBuf: Buffer | null = null;
         let hasRmPages = false;
         for (const [entryName, entryBuf] of entries.entries()) {
@@ -720,6 +725,7 @@ export function createApp(options: ServerOptions = {}) {
     dataDir: store ? store.dataDir : null,
     schemaVersion: process.env.HASH_SCHEMA_VERSION === "4" ? "4" : "3",
     createFallbackPdf: createSamplePdf,
+    readDocBinary: (docId) => store?.readDocBinary(docId),
   });
   for (const u of users.values()) {
     sync15.ensureUserSyncedFromDocs(u.id, docs);
@@ -753,6 +759,22 @@ export function createApp(options: ServerOptions = {}) {
     store?.saveDocsMeta(docs);
   }
 
+  function resolveDocBinary(
+    doc: DocRecord,
+    preferredMode: "native" | "rmdoc" | "pdf" = "native"
+  ): Buffer | undefined {
+    if (preferredMode === "rmdoc") {
+      const fromSync = sync15.extractDocBinary(doc.userId, doc.id, "rmdoc");
+      if (fromSync) return fromSync;
+      if (doc.content) return doc.content;
+      return store?.readDocBinary(doc.id);
+    }
+    if (doc.content) return doc.content;
+    const fromSync = sync15.extractDocBinary(doc.userId, doc.id, preferredMode);
+    if (fromSync) return fromSync;
+    return store?.readDocBinary(doc.id);
+  }
+
   function persistDoc(doc: DocRecord, includeBinary = false) {
     if (store) {
       if (includeBinary) {
@@ -772,6 +794,9 @@ export function createApp(options: ServerOptions = {}) {
           err instanceof Error ? err.message : String(err)
         }`
       );
+    }
+    if (store) {
+      doc.content = undefined;
     }
   }
 
@@ -871,6 +896,10 @@ export function createApp(options: ServerOptions = {}) {
           err instanceof Error ? err.message : String(err)
         }`
       );
+    }
+    if (store) {
+      welcomeRec.content = undefined;
+      notesRec.content = undefined;
     }
   }
 
@@ -1422,7 +1451,7 @@ export function createApp(options: ServerOptions = {}) {
 
   app.use(cookieParser());
   const globalJsonParser = express.json({
-    limit: "1mb",
+    limit: "10mb",
     type: ["application/json", "application/csp-report"],
   });
   app.use((req, res, next) => {
@@ -1437,7 +1466,7 @@ export function createApp(options: ServerOptions = {}) {
     }
     globalJsonParser(req, res, next);
   });
-  const tolerantJsonTextParser = express.text({ limit: "256kb", type: () => true });
+  const tolerantJsonTextParser = express.text({ limit: "10mb", type: () => true });
   const parseJsonFallback = (req: Request, res: Response, next: NextFunction) => {
     if (req.body && typeof req.body === "object" && !Buffer.isBuffer(req.body)) {
       next();
@@ -2239,7 +2268,7 @@ export function createApp(options: ServerOptions = {}) {
     }
 
     const buf =
-      doc.content ||
+      resolveDocBinary(doc, exportType === "rmdoc" ? "rmdoc" : "native") ||
       createSamplePdf(doc.name, [
         `Document ID: ${doc.id}`,
         `Type: ${doc.type || "document"}`,
@@ -2600,7 +2629,7 @@ export function createApp(options: ServerOptions = {}) {
     if (requestedDocs.length === 1 && !requestedDocs[0].isFolder) {
       const doc = requestedDocs[0];
       if (mode === "pdf") {
-        const pdfRes = resolvePdfExportBuffer(doc);
+        const pdfRes = resolvePdfExportBuffer(doc, resolveDocBinary);
         if (!pdfRes.ok || !pdfRes.buffer) {
           return {
             ok: false,
@@ -2650,7 +2679,7 @@ export function createApp(options: ServerOptions = {}) {
             ? "application/epub+zip"
             : "application/octet-stream";
       const buf =
-        doc.content ||
+        resolveDocBinary(doc, "native") ||
         createSamplePdf(doc.name, [
           `Document ID: ${doc.id}`,
           `Type: ${doc.type || "document"}`,
@@ -2709,7 +2738,7 @@ export function createApp(options: ServerOptions = {}) {
       const displayPath = [...prefixSegments, node.name].join("/");
 
       if (mode === "pdf") {
-        const pdfRes = resolvePdfExportBuffer(node);
+        const pdfRes = resolvePdfExportBuffer(node, resolveDocBinary);
         if (!pdfRes.ok || !pdfRes.buffer) {
           unsupported.push({
             id: node.id,
@@ -2735,7 +2764,7 @@ export function createApp(options: ServerOptions = {}) {
 
       const ext = node.type === "epub" ? "epub" : node.type === "notebook" ? "rmdoc" : "pdf";
       const buf =
-        node.content ||
+        resolveDocBinary(node, "native") ||
         createSamplePdf(node.name, [
           `Document ID: ${node.id}`,
           `Type: ${node.type || "document"}`,
@@ -3376,6 +3405,14 @@ export function createApp(options: ServerOptions = {}) {
               syncErr instanceof Error ? syncErr.message : String(syncErr)
             }`
           );
+        }
+        if (store) {
+          for (const docRec of stagedNewDocs) {
+            docRec.content = undefined;
+          }
+          for (const ow of stagedOverwrites) {
+            ow.next.content = undefined;
+          }
         }
       } catch (err) {
         for (const id of committedNewIds) {
@@ -4295,7 +4332,7 @@ export function createApp(options: ServerOptions = {}) {
     try {
       const summary = sync15.reconcileTabletRootIntoDocs(uid, rootHash, docs, store);
       console.log(
-        `[sync15] reconciled user=${uid} root=${rootHash.slice(0, 12)} upserted=${summary.upserted} removed=${summary.removed}`
+        `[sync15] reconciled user=${uid} root=${rootHash.slice(0, 12)} changed=${summary.changed} unchanged=${summary.unchanged} removed=${summary.removed} ms=${summary.elapsedMs}`
       );
     } catch (err) {
       console.warn(
@@ -4306,85 +4343,119 @@ export function createApp(options: ServerOptions = {}) {
     }
   }
 
-  // Signed-URL blob storage endpoints (no Bearer header — authenticated via HMAC query params)
-  app.get("/blobstorage", (req, res) => {
-    const uid = String(req.query.uid || "");
-    const rawBlobId = String(req.query.blobid || "");
-    const exp = String(req.query.exp || "");
-    const signature = String(req.query.signature || "");
-    const scope = String(req.query.scope || "");
-
-    const blobId = sanitizeBlobId(rawBlobId);
-    if (!blobId) {
-      res.sendStatus(400);
-      return;
-    }
-    if (
-      scope !== "read" ||
-      !verifyBlobUrlParams(JWT_SECRET, uid, blobId, exp, signature, scope) ||
-      !users.has(uid)
-    ) {
-      res.sendStatus(403);
-      return;
-    }
-
-    const loaded = sync15.loadBlob(uid, blobId);
-    if (!loaded) {
-      res.sendStatus(404);
-      return;
-    }
-
+  function sendStreamableBlob(
+    res: Response,
+    blobId: string,
+    loaded: StreamableBlob
+  ) {
     res.setHeader("x-goog-hash", `crc32c=${loaded.crc32c}`);
     if (blobId === "root") {
       res.setHeader("x-goog-generation", String(loaded.generation));
     }
     res.setHeader("Content-Length", String(loaded.size));
-    res.type("application/octet-stream").send(loaded.data);
-  });
-
-  app.put("/blobstorage", rawBlobBodyParser, (req, res) => {
-    const uid = String(req.query.uid || "");
-    const rawBlobId = String(req.query.blobid || "");
-    const exp = String(req.query.exp || "");
-    const signature = String(req.query.signature || "");
-    const scope = String(req.query.scope || "");
-
-    const blobId = sanitizeBlobId(rawBlobId);
-    if (!blobId) {
-      res.sendStatus(400);
+    res.setHeader("Content-Type", "application/octet-stream");
+    if (loaded.kind === "buffer") {
+      res.send(loaded.data);
       return;
     }
-    if (
-      scope !== "write" ||
-      !verifyBlobUrlParams(JWT_SECRET, uid, blobId, exp, signature, scope) ||
-      !users.has(uid)
-    ) {
-      res.sendStatus(403);
-      return;
-    }
+    const stream = fs.createReadStream(loaded.filePath, { highWaterMark: 256 * 1024 });
+    res.on("close", () => {
+      if (!stream.destroyed) {
+        stream.destroy();
+      }
+    });
+    stream.on("error", () => {
+      if (!res.headersSent) {
+        res.sendStatus(404);
+      } else {
+        res.destroy();
+      }
+    });
+    stream.pipe(res);
+  }
 
-    const data = Buffer.isBuffer(req.body)
-      ? req.body
-      : Buffer.from(typeof req.body === "string" ? req.body : "", "utf8");
-    const genHeader = String(req.get("x-goog-if-generation-match") || "").trim();
-    const expectedGen = genHeader ? Number.parseInt(genHeader, 10) || 0 : 0;
+  // Signed-URL blob storage endpoints (no Bearer header — authenticated via HMAC query params)
+  app.get("/blobstorage", async (req, res, next) => {
+    try {
+      const uid = String(req.query.uid || "");
+      const rawBlobId = String(req.query.blobid || "");
+      const exp = String(req.query.exp || "");
+      const signature = String(req.query.signature || "");
+      const scope = String(req.query.scope || "");
 
-    const stored = sync15.storeBlob(uid, blobId, data, expectedGen);
-    if (!stored.ok) {
-      if (stored.conflict) {
-        res.sendStatus(412);
+      const blobId = sanitizeBlobId(rawBlobId);
+      if (!blobId) {
+        res.sendStatus(400);
         return;
       }
-      res.status(400).json({ error: stored.error });
-      return;
-    }
+      if (
+        scope !== "read" ||
+        !verifyBlobUrlParams(JWT_SECRET, uid, blobId, exp, signature, scope) ||
+        !users.has(uid)
+      ) {
+        res.sendStatus(403);
+        return;
+      }
 
-    if (blobId === "root" && stored.hash) {
-      reconcileCommittedRoot(uid, stored.hash);
-    }
+      const loaded = await sync15.loadBlobStreamable(uid, blobId);
+      if (!loaded) {
+        res.sendStatus(404);
+        return;
+      }
 
-    res.setHeader("x-goog-generation", String(stored.generation));
-    res.status(200).json({});
+      sendStreamableBlob(res, blobId, loaded);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put("/blobstorage", rawBlobBodyParser, async (req, res, next) => {
+    try {
+      const uid = String(req.query.uid || "");
+      const rawBlobId = String(req.query.blobid || "");
+      const exp = String(req.query.exp || "");
+      const signature = String(req.query.signature || "");
+      const scope = String(req.query.scope || "");
+
+      const blobId = sanitizeBlobId(rawBlobId);
+      if (!blobId) {
+        res.sendStatus(400);
+        return;
+      }
+      if (
+        scope !== "write" ||
+        !verifyBlobUrlParams(JWT_SECRET, uid, blobId, exp, signature, scope) ||
+        !users.has(uid)
+      ) {
+        res.sendStatus(403);
+        return;
+      }
+
+      const data = Buffer.isBuffer(req.body)
+        ? req.body
+        : Buffer.from(typeof req.body === "string" ? req.body : "", "utf8");
+      const genHeader = String(req.get("x-goog-if-generation-match") || "").trim();
+      const expectedGen = genHeader ? Number.parseInt(genHeader, 10) || 0 : 0;
+
+      const stored = await sync15.storeBlobAsync(uid, blobId, data, expectedGen);
+      if (!stored.ok) {
+        if (stored.conflict) {
+          res.sendStatus(412);
+          return;
+        }
+        res.status(400).json({ error: stored.error });
+        return;
+      }
+
+      if (blobId === "root" && stored.hash) {
+        reconcileCommittedRoot(uid, stored.hash);
+      }
+
+      res.setHeader("x-goog-generation", String(stored.generation));
+      res.status(200).json({});
+    } catch (err) {
+      next(err);
+    }
   });
 
   app.get(["/sync/v2/root", "/sync/v3/root"], authMiddleware, (req: AuthedRequest, res) => {
@@ -4456,18 +4527,30 @@ export function createApp(options: ServerOptions = {}) {
     }
   );
 
-  app.post("/sync/v3/check-files", authMiddleware, (req: AuthedRequest, res) => {
-    const uid = req.currentUser!.id;
-    const files: unknown[] = Array.isArray(req.body?.files) ? req.body.files : [];
-    const missingFiles: string[] = [];
-    for (const raw of files) {
-      const id = String(raw || "").trim();
-      if (!id) continue;
-      if (!sync15.hasBlob(uid, id)) {
-        missingFiles.push(id);
+  app.post("/sync/v3/check-files", authMiddleware, async (req: AuthedRequest, res, next) => {
+    try {
+      const uid = req.currentUser!.id;
+      const files: unknown[] = Array.isArray(req.body?.files) ? req.body.files : [];
+      const ids = files
+        .map((raw) => String(raw || "").trim())
+        .filter((id) => id.length > 0);
+      const missingFiles: string[] = [];
+      const BATCH_SIZE = 64;
+      for (let i = 0; i < ids.length; i += BATCH_SIZE) {
+        const batch = ids.slice(i, i + BATCH_SIZE);
+        const results = await Promise.all(
+          batch.map((id) => sync15.hasBlobAsync(uid, id))
+        );
+        for (let j = 0; j < batch.length; j += 1) {
+          if (!results[j]) {
+            missingFiles.push(batch[j]);
+          }
+        }
       }
+      res.json({ missingFiles });
+    } catch (err) {
+      next(err);
     }
-    res.json({ missingFiles });
   });
 
   app.get("/sync/v3/missing", authMiddleware, (_req, res) => {
@@ -4553,24 +4636,23 @@ export function createApp(options: ServerOptions = {}) {
   app.get(
     ["/sync/v2/files/:hash", "/sync/v3/files/:hash", "/sync/v4/files/:hash"],
     authMiddleware,
-    (req: AuthedRequest, res) => {
-      const uid = req.currentUser!.id;
-      const blobId = sanitizeBlobId(String(req.params.hash || ""));
-      if (!blobId) {
-        res.sendStatus(400);
-        return;
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const uid = req.currentUser!.id;
+        const blobId = sanitizeBlobId(String(req.params.hash || ""));
+        if (!blobId) {
+          res.sendStatus(400);
+          return;
+        }
+        const loaded = await sync15.loadBlobStreamable(uid, blobId);
+        if (!loaded) {
+          res.sendStatus(404);
+          return;
+        }
+        sendStreamableBlob(res, blobId, loaded);
+      } catch (err) {
+        next(err);
       }
-      const loaded = sync15.loadBlob(uid, blobId);
-      if (!loaded) {
-        res.sendStatus(404);
-        return;
-      }
-      res.setHeader("x-goog-hash", `crc32c=${loaded.crc32c}`);
-      if (blobId === "root") {
-        res.setHeader("x-goog-generation", String(loaded.generation));
-      }
-      res.setHeader("Content-Length", String(loaded.size));
-      res.type("application/octet-stream").send(loaded.data);
     }
   );
 
@@ -4578,31 +4660,35 @@ export function createApp(options: ServerOptions = {}) {
     ["/sync/v2/files/:hash", "/sync/v3/files/:hash", "/sync/v4/files/:hash"],
     authMiddleware,
     rawBlobBodyParser,
-    (req: AuthedRequest, res) => {
-      const uid = req.currentUser!.id;
-      const blobId = sanitizeBlobId(String(req.params.hash || ""));
-      if (!blobId) {
-        res.status(400).json({ error: "Invalid blob hash" });
-        return;
-      }
-      const data = Buffer.isBuffer(req.body)
-        ? req.body
-        : Buffer.from(typeof req.body === "string" ? req.body : "", "utf8");
-      const genHeader = String(req.get("x-goog-if-generation-match") || "").trim();
-      const expectedGen = genHeader ? Number.parseInt(genHeader, 10) || 0 : 0;
-      const stored = sync15.storeBlob(uid, blobId, data, expectedGen);
-      if (!stored.ok) {
-        if (stored.conflict) {
-          res.sendStatus(412);
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const uid = req.currentUser!.id;
+        const blobId = sanitizeBlobId(String(req.params.hash || ""));
+        if (!blobId) {
+          res.status(400).json({ error: "Invalid blob hash" });
           return;
         }
-        res.status(400).json({ error: stored.error });
-        return;
+        const data = Buffer.isBuffer(req.body)
+          ? req.body
+          : Buffer.from(typeof req.body === "string" ? req.body : "", "utf8");
+        const genHeader = String(req.get("x-goog-if-generation-match") || "").trim();
+        const expectedGen = genHeader ? Number.parseInt(genHeader, 10) || 0 : 0;
+        const stored = await sync15.storeBlobAsync(uid, blobId, data, expectedGen);
+        if (!stored.ok) {
+          if (stored.conflict) {
+            res.sendStatus(412);
+            return;
+          }
+          res.status(400).json({ error: stored.error });
+          return;
+        }
+        if (blobId === "root" && stored.hash) {
+          reconcileCommittedRoot(uid, stored.hash);
+        }
+        res.sendStatus(200);
+      } catch (err) {
+        next(err);
       }
-      if (blobId === "root" && stored.hash) {
-        reconcileCommittedRoot(uid, stored.hash);
-      }
-      res.sendStatus(200);
     }
   );
 
@@ -4694,9 +4780,12 @@ async function startServer() {
     console.error(`[startup] UI build directory missing at ${distDir}; run npm run build first.`);
   }
 
-  app.listen(PORT, HOST, () => {
+  const httpServer = app.listen(PORT, HOST, () => {
     console.log(`rmfakecloud listening on http://${HOST}:${PORT}`);
   });
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+  httpServer.requestTimeout = 300_000;
 }
 
 if (

@@ -22,14 +22,35 @@ const CRC32C_TABLE = (() => {
   return table;
 })();
 
-export function computeCrc32cBase64(buf: Buffer): string {
-  let crc = 0xffffffff;
+export function updateCrc32c(crc: number, buf: Buffer): number {
+  let c = crc >>> 0;
   for (let i = 0; i < buf.length; i += 1) {
-    crc = CRC32C_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+    c = CRC32C_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
   }
+  return c >>> 0;
+}
+
+export function finalizeCrc32cBase64(crc: number): string {
   const out = Buffer.alloc(4);
   out.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 0);
   return out.toString("base64");
+}
+
+export function computeCrc32cBase64(buf: Buffer): string {
+  return finalizeCrc32cBase64(updateCrc32c(0xffffffff, buf));
+}
+
+export async function computeFileCrc32cBase64(filePath: string): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    let crc = 0xffffffff;
+    const stream = fs.createReadStream(filePath, { highWaterMark: 256 * 1024 });
+    stream.on("data", (chunk: Buffer | string) => {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      crc = updateCrc32c(crc, buf);
+    });
+    stream.on("error", reject);
+    stream.on("end", () => resolve(finalizeCrc32cBase64(crc)));
+  });
 }
 
 export function sha256Hex(buf: Buffer | string): string {
@@ -64,6 +85,22 @@ export interface LoadedBlob {
   crc32c: string;
 }
 
+export type StreamableBlob =
+  | {
+      kind: "file";
+      filePath: string;
+      generation: number;
+      size: number;
+      crc32c: string;
+    }
+  | {
+      kind: "buffer";
+      data: Buffer;
+      generation: number;
+      size: number;
+      crc32c: string;
+    };
+
 export type StoreBlobResult =
   | { ok: true; generation: number; hash?: string }
   | { ok: false; conflict: true; generation: number }
@@ -75,6 +112,8 @@ const DOC_TYPE = "80000000";
 const FILE_TYPE = "0";
 const ROOT_BLOB_ID = "root";
 const HISTORY_FILE = ".root.history";
+const RECONCILED_FILE = ".reconciled.json";
+const MAX_CRC_CACHE_ENTRIES = 20000;
 
 function compareLex(a: string, b: string): number {
   if (a < b) return -1;
@@ -388,26 +427,43 @@ export interface Sync15EngineOptions {
   dataDir: string | null;
   schemaVersion?: "3" | "4";
   createFallbackPdf: (title: string, lines: string[]) => Buffer;
+  readDocBinary?: (docId: string) => Buffer | undefined;
 }
 
 export class Sync15Engine {
   private readonly syncRootDir: string | null;
   private readonly schemaVersion: "3" | "4";
   private readonly createFallbackPdf: (title: string, lines: string[]) => Buffer;
+  private readonly readDocBinaryFn?: (docId: string) => Buffer | undefined;
 
-  // In-memory store (used when dataDir === null, and as generation/blob mirror)
+  // In-memory store (used when dataDir === null)
   private readonly memBlobs = new Map<string, Map<string, Buffer>>();
   private readonly memRoots = new Map<string, SyncRootInfo>();
+
+  // Lightweight per-user reconciled index cache: uid -> (docId -> docIndexHash)
+  private readonly reconciledDocHashes = new Map<string, Map<string, string>>();
+  // Bounded CRC32C cache for immutable 64-hex content-addressed blobs
+  private readonly crcCache = new Map<string, string>();
 
   constructor(options: Sync15EngineOptions) {
     this.schemaVersion = options.schemaVersion === "4" ? "4" : "3";
     this.createFallbackPdf = options.createFallbackPdf;
+    this.readDocBinaryFn = options.readDocBinary;
     if (options.dataDir) {
       this.syncRootDir = path.resolve(options.dataDir, "sync");
       fs.mkdirSync(this.syncRootDir, { recursive: true, mode: 0o700 });
     } else {
       this.syncRootDir = null;
     }
+  }
+
+  private cacheCrc(blobId: string, crc32c: string): void {
+    if (!/^[a-f0-9]{64}$/.test(blobId)) return;
+    if (this.crcCache.size >= MAX_CRC_CACHE_ENTRIES) {
+      const oldest = this.crcCache.keys().next().value;
+      if (oldest) this.crcCache.delete(oldest);
+    }
+    this.crcCache.set(blobId, crc32c);
   }
 
   private getUserDir(uid: string): string | null {
@@ -435,18 +491,57 @@ export class Sync15Engine {
     return resolved;
   }
 
-  private getHistoryPath(uid: string): string | null {
+  private getUserMetaFilePath(uid: string, filename: string): string | null {
     const userDir = this.getUserDir(uid);
     if (!userDir) return null;
-    const resolved = path.resolve(userDir, HISTORY_FILE);
+    const resolved = path.resolve(userDir, filename);
     if (!resolved.startsWith(userDir + path.sep)) {
-      throw new Error("Path traversal blocked in sync history path");
+      throw new Error("Path traversal blocked in sync metadata path");
     }
     return resolved;
   }
 
+  private loadReconciledMap(uid: string): Map<string, string> {
+    let existing = this.reconciledDocHashes.get(uid);
+    if (existing) return existing;
+
+    existing = new Map<string, string>();
+    const recPath = this.getUserMetaFilePath(uid, RECONCILED_FILE);
+    if (recPath && fs.existsSync(recPath)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(recPath, "utf8")) as Record<string, unknown>;
+        if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+          for (const [k, v] of Object.entries(raw)) {
+            if (typeof v === "string" && v) {
+              existing.set(k, v);
+            }
+          }
+        }
+      } catch {
+        // ignore corrupt cache; will rebuild incrementally
+      }
+    }
+    this.reconciledDocHashes.set(uid, existing);
+    return existing;
+  }
+
+  private saveReconciledMap(uid: string, map: Map<string, string>): void {
+    this.reconciledDocHashes.set(uid, map);
+    const recPath = this.getUserMetaFilePath(uid, RECONCILED_FILE);
+    if (!recPath) return;
+    const obj: Record<string, string> = {};
+    for (const [k, v] of map.entries()) {
+      obj[k] = v;
+    }
+    try {
+      writeAtomicFileSync(recPath, JSON.stringify(obj));
+    } catch {
+      // non-fatal cache write failure
+    }
+  }
+
   private readGenerationFromDisk(uid: string): number {
-    const histPath = this.getHistoryPath(uid);
+    const histPath = this.getUserMetaFilePath(uid, HISTORY_FILE);
     if (!histPath || !fs.existsSync(histPath)) return 0;
     try {
       const content = fs.readFileSync(histPath, "utf8");
@@ -458,7 +553,7 @@ export class Sync15Engine {
   }
 
   private appendHistoryToDisk(uid: string, rootHash: string): number {
-    const histPath = this.getHistoryPath(uid);
+    const histPath = this.getUserMetaFilePath(uid, HISTORY_FILE);
     if (!histPath) return 1;
     const existing = fs.existsSync(histPath) ? fs.readFileSync(histPath, "utf8") : "";
     const line = `${new Date().toISOString()} ${rootHash}\n`;
@@ -499,6 +594,25 @@ export class Sync15Engine {
     return Boolean(this.memBlobs.get(uid)?.has(blobId));
   }
 
+  async hasBlobAsync(uid: string, rawBlobId: string): Promise<boolean> {
+    const blobId = sanitizeBlobId(rawBlobId);
+    if (!blobId) return false;
+    if (this.syncRootDir) {
+      const blobPath = this.getBlobPath(uid, blobId);
+      if (!blobPath) return false;
+      try {
+        const st = await fs.promises.stat(blobPath);
+        return st.isFile();
+      } catch {
+        return false;
+      }
+    }
+    if (blobId === ROOT_BLOB_ID) {
+      return this.memRoots.has(uid);
+    }
+    return Boolean(this.memBlobs.get(uid)?.has(blobId));
+  }
+
   loadBlob(uid: string, rawBlobId: string): LoadedBlob | null {
     const blobId = sanitizeBlobId(rawBlobId);
     if (!blobId) return null;
@@ -522,11 +636,16 @@ export class Sync15Engine {
         const stat = fs.statSync(blobPath);
         if (!stat.isFile()) return null;
         const data = fs.readFileSync(blobPath);
+        let crc32c = this.crcCache.get(blobId);
+        if (!crc32c) {
+          crc32c = computeCrc32cBase64(data);
+          this.cacheCrc(blobId, crc32c);
+        }
         return {
           data,
           generation: 0,
           size: data.length,
-          crc32c: computeCrc32cBase64(data),
+          crc32c,
         };
       } catch {
         return null;
@@ -535,11 +654,97 @@ export class Sync15Engine {
 
     const data = this.memBlobs.get(uid)?.get(blobId);
     if (!data) return null;
+    let crc32c = this.crcCache.get(blobId);
+    if (!crc32c) {
+      crc32c = computeCrc32cBase64(data);
+      this.cacheCrc(blobId, crc32c);
+    }
     return {
       data,
       generation: 0,
       size: data.length,
-      crc32c: computeCrc32cBase64(data),
+      crc32c,
+    };
+  }
+
+  /**
+   * Async, streaming-capable blob loader for HTTP GET endpoints.
+   * For disk blobs, computes/caches CRC32C via streaming and returns a file path
+   * so Express can pipe via `fs.createReadStream` without buffering huge PDFs in RAM.
+   */
+  async loadBlobStreamable(uid: string, rawBlobId: string): Promise<StreamableBlob | null> {
+    const blobId = sanitizeBlobId(rawBlobId);
+    if (!blobId) return null;
+
+    if (blobId === ROOT_BLOB_ID) {
+      const root = this.getRoot(uid);
+      if (!root) return null;
+      const data = Buffer.from(root.hash, "utf8");
+      return {
+        kind: "buffer",
+        data,
+        generation: root.generation,
+        size: data.length,
+        crc32c: computeCrc32cBase64(data),
+      };
+    }
+
+    if (this.syncRootDir) {
+      const blobPath = this.getBlobPath(uid, blobId);
+      if (!blobPath) return null;
+      let stat: fs.Stats;
+      try {
+        stat = await fs.promises.stat(blobPath);
+        if (!stat.isFile()) return null;
+      } catch {
+        return null;
+      }
+
+      // Small blobs (<= 256 KB): read in one async syscall (fast for index/metadata/stroke blobs)
+      if (stat.size <= 256 * 1024) {
+        const data = await fs.promises.readFile(blobPath);
+        let crc32c = this.crcCache.get(blobId);
+        if (!crc32c) {
+          crc32c = computeCrc32cBase64(data);
+          this.cacheCrc(blobId, crc32c);
+        }
+        return {
+          kind: "buffer",
+          data,
+          generation: 0,
+          size: data.length,
+          crc32c,
+        };
+      }
+
+      // Large blobs (> 256 KB, e.g. PDFs/EPUBs): stream from disk with cached CRC32C
+      let crc32c = this.crcCache.get(blobId);
+      if (!crc32c) {
+        crc32c = await computeFileCrc32cBase64(blobPath);
+        this.cacheCrc(blobId, crc32c);
+      }
+      return {
+        kind: "file",
+        filePath: blobPath,
+        generation: 0,
+        size: stat.size,
+        crc32c,
+      };
+    }
+
+    const data = this.memBlobs.get(uid)?.get(blobId);
+    if (!data) return null;
+    let crc32c = this.crcCache.get(blobId);
+    if (!crc32c) {
+      crc32c = computeCrc32cBase64(data);
+      this.cacheCrc(blobId, crc32c);
+    }
+    return {
+      kind: "buffer",
+      data,
+      generation: 0,
+      size: data.length,
+      crc32c,
     };
   }
 
@@ -550,7 +755,58 @@ export class Sync15Engine {
     }
     if (this.syncRootDir) {
       const blobPath = this.getBlobPath(uid, blobId)!;
+      // Immutable content-addressed fast path: skip redundant disk write if already present
+      if (/^[a-f0-9]{64}$/.test(blobId)) {
+        try {
+          if (fs.existsSync(blobPath) && fs.statSync(blobPath).size === data.length) {
+            return;
+          }
+        } catch {
+          // proceed with write
+        }
+      }
       writeAtomicFileSync(blobPath, data);
+      this.cacheCrc(blobId, computeCrc32cBase64(data));
+      return;
+    }
+    let map = this.memBlobs.get(uid);
+    if (!map) {
+      map = new Map<string, Buffer>();
+      this.memBlobs.set(uid, map);
+    }
+    map.set(blobId, data);
+  }
+
+  /**
+   * Non-blocking atomic write for immutable content-addressed blobs during high-throughput
+   * parallel tablet uploads (avoids blocking the Node.js event loop across hundreds of blobs).
+   */
+  async writeRawBlobAsync(uid: string, rawBlobId: string, data: Buffer): Promise<void> {
+    const blobId = sanitizeBlobId(rawBlobId);
+    if (!blobId || blobId === ROOT_BLOB_ID) {
+      throw new Error("Invalid non-root blob identifier");
+    }
+    if (this.syncRootDir) {
+      const blobPath = this.getBlobPath(uid, blobId)!;
+      if (/^[a-f0-9]{64}$/.test(blobId)) {
+        try {
+          const st = await fs.promises.stat(blobPath);
+          if (st.isFile() && st.size === data.length) {
+            return;
+          }
+        } catch {
+          // file does not exist yet
+        }
+      }
+      const tmpPath = `${blobPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+      try {
+        await fs.promises.writeFile(tmpPath, data, { mode: 0o600 });
+        await fs.promises.rename(tmpPath, blobPath);
+      } catch (err) {
+        await fs.promises.unlink(tmpPath).catch(() => {});
+        throw err;
+      }
+      this.cacheCrc(blobId, computeCrc32cBase64(data));
       return;
     }
     let map = this.memBlobs.get(uid);
@@ -600,6 +856,24 @@ export class Sync15Engine {
     }
 
     this.writeRawBlob(uid, blobId, data);
+    return { ok: true, generation: 1 };
+  }
+
+  async storeBlobAsync(
+    uid: string,
+    rawBlobId: string,
+    data: Buffer,
+    expectedGeneration = 0
+  ): Promise<StoreBlobResult> {
+    const blobId = sanitizeBlobId(rawBlobId);
+    if (!blobId) {
+      return { ok: false, conflict: false, error: "Invalid blob identifier" };
+    }
+    if (blobId === ROOT_BLOB_ID) {
+      // Root commits are small (64 bytes) and must be serialized + fsynced synchronously
+      return this.storeBlob(uid, rawBlobId, data, expectedGeneration);
+    }
+    await this.writeRawBlobAsync(uid, blobId, data);
     return { ok: true, generation: 1 };
   }
 
@@ -662,8 +936,8 @@ export class Sync15Engine {
 
     const expectedGen = currentRoot?.generation ?? 0;
     const res = this.storeBlob(uid, ROOT_BLOB_ID, Buffer.from(rootHash, "utf8"), expectedGen);
+    let committed: SyncRootInfo;
     if (!res.ok) {
-      // Retry once against latest generation if concurrent update occurred
       const latest = this.getRoot(uid);
       const retry = this.storeBlob(
         uid,
@@ -674,9 +948,19 @@ export class Sync15Engine {
       if (!retry.ok) {
         throw new Error("Failed to commit updated Sync 1.5 root");
       }
-      return { hash: rootHash, generation: retry.generation };
+      committed = { hash: rootHash, generation: retry.generation };
+    } else {
+      committed = { hash: rootHash, generation: res.generation };
     }
-    return { hash: rootHash, generation: res.generation };
+
+    // Record exact doc hashes so subsequent tablet commits diff incrementally in O(changed)
+    const nextRec = new Map<string, string>();
+    for (const d of docsList) {
+      nextRec.set(d.entryName, d.hash);
+    }
+    this.saveReconciledMap(uid, nextRec);
+
+    return committed;
   }
 
   /**
@@ -756,20 +1040,20 @@ export class Sync15Engine {
         size: contentBuf.length,
       });
     } else {
-      // Fresh upload or binary replacement
+      // Fresh upload or binary replacement (load binary on-demand from disk if not in memory)
       fileMap.set(metaEntryName, metaEntry);
+      const docBinary = doc.content ?? this.readDocBinaryFn?.(doc.id);
 
-      if (doc.type === "notebook" && doc.content && isZipBuffer(doc.content)) {
+      if (doc.type === "notebook" && docBinary && isZipBuffer(docBinary)) {
         // Unpack .rmdoc / .zip notebook archive into native Sync 1.5 subfiles
         try {
-          const zipEntries = readZipEntries(doc.content);
+          const zipEntries = readZipEntries(docBinary);
           let hasContentEntry = false;
           for (const [rawEntryName, entryBuf] of zipEntries.entries()) {
             const cleanName = rawEntryName.replace(/^\/+/, "");
             if (!cleanName || cleanName.includes("..")) continue;
             const lower = cleanName.toLowerCase();
             if (lower.endsWith(".metadata")) {
-              // Use our canonical metadata (preserving name, parent, tags)
               continue;
             }
             if (lower.endsWith(".content")) {
@@ -818,7 +1102,6 @@ export class Sync15Engine {
             });
           }
         } catch {
-          // Fall back to standard notebook .content + zip entry if archive couldn't be unpacked
           const contentBuf = Buffer.from(
             JSON.stringify(buildUpstreamContentObject("notebook", doc.tags)),
             "utf8"
@@ -849,7 +1132,7 @@ export class Sync15Engine {
         });
 
         const payload =
-          doc.content ||
+          docBinary ||
           this.createFallbackPdf(doc.name, [
             `Document ID: ${doc.id}`,
             `Type: ${doc.type || "pdf"}`,
@@ -943,8 +1226,6 @@ export class Sync15Engine {
       });
     }
 
-    // If a Sync 1.5 root already exists, verify any canonical docs missing from the tree
-    // (for example, newly imported legacy docs) are added without disturbing tablet blobs.
     const { docs: treeDocs } = this.loadUserHashDocs(uid);
     const missingFromTree = userDocs.filter((d) => !treeDocs.has(d.id));
     if (missingFromTree.length > 0) {
@@ -952,23 +1233,41 @@ export class Sync15Engine {
         upserts: missingFromTree.map((doc) => ({ doc, includeBinary: true })),
       });
     }
+
+    // Seed reconciled cache if empty so the very first tablet commit is O(changed)
+    const recMap = this.loadReconciledMap(uid);
+    if (recMap.size === 0 && treeDocs.size > 0) {
+      const seeded = new Map<string, string>();
+      for (const [docId, hdoc] of treeDocs.entries()) {
+        if (allDocs.has(docId)) {
+          seeded.set(docId, hdoc.hash);
+        }
+      }
+      this.saveReconciledMap(uid, seeded);
+    }
     return existingRoot;
   }
 
   /**
-   * Reconciles a newly committed tablet Sync 1.5 root back into the canonical
-   * `docs` Map + PersistentStore so changes made on the tablet (new notebooks,
-   * folders, renames, moves, trash, deletions, tags) immediately appear in the Web UI.
+   * Incrementally reconciles a newly committed tablet Sync 1.5 root back into the
+   * canonical `docs` Map + PersistentStore.
+   *
+   * CRITICAL: Matches upstream `HashTree.Mirror` — skips unchanged document hashes
+   * in O(1), reads ONLY lightweight `.metadata` and `.content` JSON blobs for
+   * changed documents, and NEVER reads/re-zips heavy binary payloads during root
+   * commits. Full binaries are extracted lazily on demand when downloaded/previewed
+   * in the Web UI.
    */
   reconcileTabletRootIntoDocs(
     uid: string,
     rootHash: string,
     docs: Map<string, DocRecord>,
     store: PersistentStore | null
-  ): { upserted: number; removed: number } {
+  ): { changed: number; unchanged: number; removed: number; elapsedMs: number } {
+    const startedAt = Date.now();
     const rootBlob = this.loadBlob(uid, rootHash);
     if (!rootBlob) {
-      return { upserted: 0, removed: 0 };
+      return { changed: 0, unchanged: 0, removed: 0, elapsedMs: Date.now() - startedAt };
     }
 
     let rootEntries: SyncHashEntry[];
@@ -980,17 +1279,27 @@ export class Sync15Engine {
           err instanceof Error ? err.message : String(err)
         }`
       );
-      return { upserted: 0, removed: 0 };
+      return { changed: 0, unchanged: 0, removed: 0, elapsedMs: Date.now() - startedAt };
     }
 
+    const prevHashes = this.loadReconciledMap(uid);
+    const nextHashes = new Map<string, string>();
     const seenDocIds = new Set<string>();
-    let upserted = 0;
+    let changed = 0;
+    let unchanged = 0;
     let removed = 0;
 
     for (const rootEntry of rootEntries) {
       const docId = rootEntry.entryName.replace(/[^a-zA-Z0-9._-]+/g, "");
       if (!docId || docId === "." || docId === "..") continue;
       seenDocIds.add(docId);
+
+      // Fast path: skip documents whose Merkle hash is unchanged since last reconciliation
+      if (prevHashes.get(docId) === rootEntry.hash && docs.has(docId)) {
+        nextHashes.set(docId, rootEntry.hash);
+        unchanged += 1;
+        continue;
+      }
 
       const docIndexBlob = this.loadBlob(uid, rootEntry.hash);
       if (!docIndexBlob) continue;
@@ -1004,23 +1313,22 @@ export class Sync15Engine {
 
       let metaObj: Record<string, unknown> | null = null;
       let contentObj: Record<string, unknown> | null = null;
-      let pdfBuf: Buffer | undefined;
-      let epubBuf: Buffer | undefined;
-      const allSubFiles: Array<{ name: string; data: Buffer }> = [];
+      let pdfEntry: SyncHashEntry | null = null;
+      let epubEntry: SyncHashEntry | null = null;
 
+      // Only read tiny .metadata and .content JSON blobs — NEVER load heavy .pdf/.epub/.rm payloads here
       for (const sub of subEntries) {
-        const subBlob = this.loadBlob(uid, sub.hash);
-        if (!subBlob) continue;
-        allSubFiles.push({ name: sub.entryName, data: subBlob.data });
         const lower = sub.entryName.toLowerCase();
         if (lower.endsWith(".metadata") && !metaObj) {
-          metaObj = parseJsonSafe(subBlob.data);
+          const subBlob = this.loadBlob(uid, sub.hash);
+          if (subBlob) metaObj = parseJsonSafe(subBlob.data);
         } else if (lower.endsWith(".content") && !contentObj) {
-          contentObj = parseJsonSafe(subBlob.data);
-        } else if (lower.endsWith(".pdf") && !pdfBuf) {
-          pdfBuf = subBlob.data;
-        } else if (lower.endsWith(".epub") && !epubBuf) {
-          epubBuf = subBlob.data;
+          const subBlob = this.loadBlob(uid, sub.hash);
+          if (subBlob) contentObj = parseJsonSafe(subBlob.data);
+        } else if (lower.endsWith(".pdf") && !pdfEntry) {
+          pdfEntry = sub;
+        } else if (lower.endsWith(".epub") && !epubEntry) {
+          epubEntry = sub;
         }
       }
 
@@ -1046,7 +1354,7 @@ export class Sync15Engine {
       ]);
 
       let docType: DocRecord["type"] = "";
-      let binaryContent: Buffer | undefined;
+      let displaySize = rootEntry.size;
 
       if (!isFolder) {
         const declaredType =
@@ -1054,12 +1362,12 @@ export class Sync15Engine {
             ? contentObj.fileType.toLowerCase()
             : "";
 
-        if (pdfBuf && (declaredType === "pdf" || !declaredType)) {
+        if (pdfEntry && (declaredType === "pdf" || !declaredType)) {
           docType = "pdf";
-          binaryContent = pdfBuf;
-        } else if (epubBuf && (declaredType === "epub" || !declaredType)) {
+          displaySize = pdfEntry.size;
+        } else if (epubEntry && (declaredType === "epub" || !declaredType)) {
           docType = "epub";
-          binaryContent = epubBuf;
+          displaySize = epubEntry.size;
         } else {
           docType =
             declaredType === "pdf"
@@ -1067,10 +1375,9 @@ export class Sync15Engine {
               : declaredType === "epub"
                 ? "epub"
                 : "notebook";
-          if (allSubFiles.length > 0) {
-            binaryContent = buildZipBuffer(allSubFiles);
-          }
         }
+      } else {
+        displaySize = 0;
       }
 
       const rec: DocRecord = {
@@ -1081,20 +1388,18 @@ export class Sync15Engine {
         isFolder,
         type: docType,
         lastModified,
-        size: binaryContent ? binaryContent.length : rootEntry.size,
+        size: displaySize,
         tags,
-        content: binaryContent,
+        // Binaries live canonically in Sync 1.5 blob store and are read on demand
+        content: undefined,
       };
 
       docs.set(docId, rec);
       if (store) {
-        if (!isFolder && binaryContent) {
-          store.saveDocBinaryAndMeta(rec);
-        } else {
-          store.saveDocMetadataOnly(rec);
-        }
+        store.saveDocMetadataOnly(rec);
       }
-      upserted += 1;
+      nextHashes.set(docId, rootEntry.hash);
+      changed += 1;
     }
 
     // Remove docs that were permanently deleted on the tablet
@@ -1106,11 +1411,81 @@ export class Sync15Engine {
       }
     }
 
-    if (store && (upserted > 0 || removed > 0)) {
+    this.saveReconciledMap(uid, nextHashes);
+    if (store && (changed > 0 || removed > 0)) {
       store.saveDocsMeta(docs);
     }
 
-    return { upserted, removed };
+    return { changed, unchanged, removed, elapsedMs: Date.now() - startedAt };
+  }
+
+  /**
+   * Lazily extracts a document's binary payload directly from its Sync 1.5 blobs
+   * on demand (for Web UI download, preview, or export) without holding all user
+   * documents in RAM.
+   */
+  extractDocBinary(
+    uid: string,
+    docId: string,
+    preferredMode: "native" | "rmdoc" | "pdf" = "native"
+  ): Buffer | null {
+    const root = this.getRoot(uid);
+    if (!root) return null;
+    const rootBlob = this.loadBlob(uid, root.hash);
+    if (!rootBlob) return null;
+
+    let rootEntries: SyncHashEntry[];
+    try {
+      rootEntries = parseSyncIndex(rootBlob.data).entries;
+    } catch {
+      return null;
+    }
+
+    const docRootEntry = rootEntries.find((e) => e.entryName === docId);
+    if (!docRootEntry) return null;
+
+    const docIndexBlob = this.loadBlob(uid, docRootEntry.hash);
+    if (!docIndexBlob) return null;
+
+    let subEntries: SyncHashEntry[];
+    try {
+      subEntries = parseSyncIndex(docIndexBlob.data).entries;
+    } catch {
+      return null;
+    }
+
+    if (preferredMode === "rmdoc") {
+      const zipFiles: Array<{ name: string; data: Buffer }> = [];
+      for (const sub of subEntries) {
+        const b = this.loadBlob(uid, sub.hash);
+        if (b) zipFiles.push({ name: sub.entryName, data: b.data });
+      }
+      return zipFiles.length > 0 ? buildZipBuffer(zipFiles) : null;
+    }
+
+    const pdfSub = subEntries.find((s) => s.entryName.toLowerCase().endsWith(".pdf"));
+    if (preferredMode === "pdf") {
+      if (!pdfSub) return null;
+      return this.loadBlob(uid, pdfSub.hash)?.data ?? null;
+    }
+
+    if (pdfSub) {
+      const b = this.loadBlob(uid, pdfSub.hash);
+      if (b) return b.data;
+    }
+    const epubSub = subEntries.find((s) => s.entryName.toLowerCase().endsWith(".epub"));
+    if (epubSub) {
+      const b = this.loadBlob(uid, epubSub.hash);
+      if (b) return b.data;
+    }
+
+    // Notebook: package all subfiles into an .rmdoc archive on demand
+    const zipFiles: Array<{ name: string; data: Buffer }> = [];
+    for (const sub of subEntries) {
+      const b = this.loadBlob(uid, sub.hash);
+      if (b) zipFiles.push({ name: sub.entryName, data: b.data });
+    }
+    return zipFiles.length > 0 ? buildZipBuffer(zipFiles) : null;
   }
 
   /**
@@ -1118,15 +1493,6 @@ export class Sync15Engine {
    * archive (preserving all `.rm` strokes, `.pagedata`, `.content`, `.metadata`, etc.).
    */
   exportDocAsRmDoc(uid: string, docId: string): Buffer | null {
-    const { docs } = this.loadUserHashDocs(uid);
-    const hashDoc = docs.get(docId);
-    if (!hashDoc || hashDoc.files.length === 0) return null;
-    const entries: Array<{ name: string; data: Buffer }> = [];
-    for (const f of hashDoc.files) {
-      const b = this.loadBlob(uid, f.hash);
-      if (!b) return null;
-      entries.push({ name: f.entryName, data: b.data });
-    }
-    return buildZipBuffer(entries);
+    return this.extractDocBinary(uid, docId, "rmdoc");
   }
 }

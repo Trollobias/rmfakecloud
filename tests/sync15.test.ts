@@ -14,6 +14,7 @@ import {
   serializeRootIndex,
   sha256Hex,
 } from "../server/sync15";
+import { readZipEntries } from "../server/zip";
 
 const TEST_JWT_SECRET = "sync15-test-secret-key-at-least-32-chars-long";
 const SAMPLE_PDF = Buffer.from(
@@ -21,20 +22,25 @@ const SAMPLE_PDF = Buffer.from(
   "utf8"
 );
 
-function startTestServer(dataDir: string | null) {
-  const { app } = createApp({
+function startTestServer(dataDir: string | null, rateLimitMax = 200) {
+  const ctx = createApp({
     jwtSecret: TEST_JWT_SECRET,
     openRegistration: true,
     seedEnvAdmin: null,
     dataDir,
     legacyImportEnabled: false,
-    rateLimitMax: 200,
+    rateLimitMax,
   });
-  return new Promise<{ baseUrl: string; close: () => Promise<void> }>((resolve) => {
-    const server = app.listen(0, "127.0.0.1", () => {
+  return new Promise<{
+    baseUrl: string;
+    docs: typeof ctx.docs;
+    close: () => Promise<void>;
+  }>((resolve) => {
+    const server = ctx.app.listen(0, "127.0.0.1", () => {
       const addr = server.address() as AddressInfo;
       resolve({
         baseUrl: `http://127.0.0.1:${addr.port}`,
+        docs: ctx.docs,
         close: () => new Promise<void>((res) => server.close(() => res())),
       });
     });
@@ -598,5 +604,305 @@ test("Signed URLs (/sync/v2/signed-urls/*) work via /blobstorage without Bearer 
     assert.equal(tamperedRes.status, 403);
   } finally {
     await srv.close();
+  }
+});
+
+test("Large library (400+ docs): incremental O(changed) root commits past 64+ items, streaming >256KB blobs, 4000-hash check-files, and on-demand rmdoc download", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rmfc-sync15-large-"));
+  let srv = await startTestServer(tmpDir, 5000);
+
+  try {
+    const { webToken, tabletToken } = await setupAndPairTablet(
+      srv.baseUrl,
+      "heavyuser",
+      "StrongHeavyPass!12345"
+    );
+
+    // Pull initial root (3 seeded docs)
+    const initRootRes = await fetch(`${srv.baseUrl}/sync/v4/root`, {
+      headers: { Authorization: `Bearer ${tabletToken}` },
+    });
+    assert.equal(initRootRes.status, 200);
+    const initRoot = (await initRootRes.json()) as { generation: number; hash: string };
+    const initRootIdx = parseSyncIndex(
+      Buffer.from(
+        await (
+          await fetch(`${srv.baseUrl}/sync/v3/files/${initRoot.hash}`, {
+            headers: { Authorization: `Bearer ${tabletToken}` },
+          })
+        ).arrayBuffer()
+      )
+    );
+
+    // Seed 402 initial tablet docs directly into the first batch root (matching user's 402-doc library)
+    const currentDocs: Array<{
+      entryName: string;
+      hash: string;
+      size: number;
+      files: Array<{ entryName: string; hash: string; type: string; subfiles: number; size: number }>;
+    }> = initRootIdx.entries.map((e) => ({
+      entryName: e.entryName,
+      hash: e.hash,
+      size: e.size,
+      files: new Array(e.subfiles),
+    }));
+
+    // Create one large (> 350 KB) PDF blob to exercise streaming file downloads (> 256 KB threshold)
+    const largePdfPadding = Buffer.alloc(360 * 1024, 0x20); // 360 KB spaces inside PDF comment
+    const largePdfBuf = Buffer.concat([
+      Buffer.from("%PDF-1.4\n%", "utf8"),
+      largePdfPadding,
+      Buffer.from(
+        "\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n",
+        "utf8"
+      ),
+    ]);
+    const largePdfHash = sha256Hex(largePdfBuf);
+    const putLargePdf = await fetch(`${srv.baseUrl}/sync/v3/files/${largePdfHash}`, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${tabletToken}`,
+        "Content-Type": "application/octet-stream",
+      },
+      body: largePdfBuf,
+    });
+    assert.equal(putLargePdf.status, 200);
+
+    // Shared small notebook content/rm blobs (realistic deduplication across 402 docs)
+    const sharedContentBuf = Buffer.from(
+      JSON.stringify({ fileType: "notebook", pageCount: 1, pages: ["p1"], tags: ["bulk"] }),
+      "utf8"
+    );
+    const sharedContentHash = sha256Hex(sharedContentBuf);
+    const sharedRmBuf = Buffer.from("reMarkable .lines file, version=6          BULK_STROKE", "utf8");
+    const sharedRmHash = sha256Hex(sharedRmBuf);
+
+    for (const [h, b] of [
+      [sharedContentHash, sharedContentBuf],
+      [sharedRmHash, sharedRmBuf],
+    ] as const) {
+      const r = await fetch(`${srv.baseUrl}/sync/v3/files/${h}`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${tabletToken}` },
+        body: b,
+      });
+      assert.equal(r.status, 200);
+    }
+
+    // Helper to upload a doc's metadata + docIndex and return root entry descriptor
+    const createTabletDoc = async (idx: number, isLargePdf = false) => {
+      const docId = crypto.randomUUID();
+      const metaBuf = Buffer.from(
+        JSON.stringify({
+          visibleName: isLargePdf ? "Large Streaming Manual" : `Notebook #${idx}`,
+          type: "DocumentType",
+          parent: "",
+          lastModified: String(Date.now()),
+          version: 1,
+          deleted: false,
+          pinned: false,
+          synced: true,
+          tags: ["batch-sync"],
+        }),
+        "utf8"
+      );
+      const metaHash = sha256Hex(metaBuf);
+      const files = isLargePdf
+        ? [
+            {
+              entryName: `${docId}.content`,
+              hash: sha256Hex(Buffer.from('{"fileType":"pdf","pageCount":1}', "utf8")),
+              type: "0",
+              subfiles: 0,
+              size: 32,
+            },
+            { entryName: `${docId}.metadata`, hash: metaHash, type: "0", subfiles: 0, size: metaBuf.length },
+            { entryName: `${docId}.pdf`, hash: largePdfHash, type: "0", subfiles: 0, size: largePdfBuf.length },
+          ]
+        : [
+            { entryName: `${docId}.content`, hash: sharedContentHash, type: "0", subfiles: 0, size: sharedContentBuf.length },
+            { entryName: `${docId}.metadata`, hash: metaHash, type: "0", subfiles: 0, size: metaBuf.length },
+            { entryName: `${docId}/p1.rm`, hash: sharedRmHash, type: "0", subfiles: 0, size: sharedRmBuf.length },
+          ];
+      if (isLargePdf) {
+        const pdfContentBuf = Buffer.from('{"fileType":"pdf","pageCount":1}', "utf8");
+        await fetch(`${srv.baseUrl}/sync/v3/files/${sha256Hex(pdfContentBuf)}`, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${tabletToken}` },
+          body: pdfContentBuf,
+        });
+      }
+      const docHash = hashSyncEntries(files);
+      const docIdxBuf = serializeDocIndex(files);
+
+      const [r1, r2] = await Promise.all([
+        fetch(`${srv.baseUrl}/sync/v3/files/${metaHash}`, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${tabletToken}` },
+          body: metaBuf,
+        }),
+        fetch(`${srv.baseUrl}/sync/v3/files/${docHash}`, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${tabletToken}` },
+          body: docIdxBuf,
+        }),
+      ]);
+      assert.equal(r1.status, 200);
+      assert.equal(r2.status, 200);
+
+      return {
+        docId,
+        entry: {
+          entryName: docId,
+          hash: docHash,
+          size: files.reduce((s, f) => s + f.size, 0),
+          files,
+        },
+      };
+    };
+
+    // Upload 402 initial docs in parallel batches of 32
+    let largePdfDocId = "";
+    for (let i = 0; i < 402; i += 32) {
+      const batchPromises: Array<Promise<{ docId: string; entry: (typeof currentDocs)[number] }>> = [];
+      for (let j = i; j < Math.min(i + 32, 402); j += 1) {
+        batchPromises.push(createTabletDoc(j, j === 0));
+      }
+      const created = await Promise.all(batchPromises);
+      for (let k = 0; k < created.length; k += 1) {
+        if (i + k === 0) largePdfDocId = created[k].docId;
+        currentDocs.push(created[k].entry);
+      }
+    }
+
+    let currentGen = initRoot.generation;
+    const commitCurrentRoot = async () => {
+      const nextHash = hashSyncEntries(currentDocs);
+      const nextIdxBuf = serializeRootIndex(currentDocs, "3");
+      const putIdx = await fetch(`${srv.baseUrl}/sync/v3/files/${nextHash}`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${tabletToken}` },
+        body: nextIdxBuf,
+      });
+      assert.equal(putIdx.status, 200);
+
+      const commit = await fetch(`${srv.baseUrl}/sync/v3/root`, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${tabletToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ hash: nextHash, generation: currentGen, broadcast: true }),
+      });
+      assert.equal(commit.status, 200);
+      const body = (await commit.json()) as { generation: number; hash: string };
+      assert.equal(body.generation, currentGen + 1);
+      currentGen = body.generation;
+      return body;
+    };
+
+    // Initial 405-doc commit
+    await commitCurrentRoot();
+
+    // Now simulate xochitl committing 10 consecutive batches of 8 new items each (80 items > old 64-item crash limit!)
+    let sampleTabletNotebookId = "";
+    const batchStartMs = Date.now();
+    for (let round = 0; round < 10; round += 1) {
+      const roundCreated = await Promise.all(
+        Array.from({ length: 8 }, (_, k) => createTabletDoc(500 + round * 8 + k, false))
+      );
+      for (const item of roundCreated) {
+        if (!sampleTabletNotebookId) sampleTabletNotebookId = item.docId;
+        currentDocs.push(item.entry);
+      }
+      await commitCurrentRoot();
+    }
+    const tenBatchesElapsedMs = Date.now() - batchStartMs;
+    assert.ok(
+      tenBatchesElapsedMs < 15_000,
+      `10 incremental commits over 400+ docs took too long: ${tenBatchesElapsedMs}ms`
+    );
+
+    // Verify zero binaries are pinned in RAM on disk-backed docs Map
+    for (const d of srv.docs.values()) {
+      assert.equal(d.content, undefined, `doc ${d.id} must not pin binary content in RAM`);
+    }
+
+    // Verify no duplicate files/<id>.bin was written for tablet-synced notebooks
+    assert.equal(
+      fs.existsSync(path.join(tmpDir, "files", `${sampleTabletNotebookId}.bin`)),
+      false,
+      "Tablet-synced notebook should live canonically in sync/ without duplicate .bin"
+    );
+
+    // Verify large >256KB PDF streams cleanly via /sync/v3/files/:hash AND signed /blobstorage with exact CRC32C
+    const expectedLargeCrc = computeCrc32cBase64(largePdfBuf);
+    const streamRes = await fetch(`${srv.baseUrl}/sync/v3/files/${largePdfHash}`, {
+      headers: { Authorization: `Bearer ${tabletToken}` },
+    });
+    assert.equal(streamRes.status, 200);
+    assert.equal(streamRes.headers.get("x-goog-hash"), `crc32c=${expectedLargeCrc}`);
+    assert.equal(Number(streamRes.headers.get("content-length")), largePdfBuf.length);
+    const streamedBuf = Buffer.from(await streamRes.arrayBuffer());
+    assert.deepEqual(streamedBuf, largePdfBuf);
+
+    const signedDlRes = await fetch(`${srv.baseUrl}/sync/v2/signed-urls/downloads`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tabletToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ relative_path: largePdfHash, http_method: "GET" }),
+    });
+    assert.equal(signedDlRes.status, 200);
+    const signedDl = (await signedDlRes.json()) as { url: string };
+    const blobStreamRes = await fetch(signedDl.url.replace(/^https:\/\/[^/]+/, srv.baseUrl));
+    assert.equal(blobStreamRes.status, 200);
+    assert.equal(blobStreamRes.headers.get("x-goog-hash"), `crc32c=${expectedLargeCrc}`);
+    assert.deepEqual(Buffer.from(await blobStreamRes.arrayBuffer()), largePdfBuf);
+
+    // Verify POST /sync/v3/check-files handles 4,000 hashes cleanly without 413 Payload Too Large
+    const checkHashes: string[] = [largePdfHash, sharedContentHash, sharedRmHash];
+    const missingProbe = sha256Hex("missing-in-4000-probe");
+    checkHashes.push(missingProbe);
+    for (let i = 0; i < 3996; i += 1) {
+      checkHashes.push(sharedContentHash);
+    }
+    const bigCheckRes = await fetch(`${srv.baseUrl}/sync/v3/check-files`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tabletToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ files: checkHashes }),
+    });
+    assert.equal(bigCheckRes.status, 200);
+    const bigCheckJson = (await bigCheckRes.json()) as { missingFiles: string[] };
+    assert.deepEqual(bigCheckJson.missingFiles, [missingProbe]);
+
+    // Verify on-demand Web UI download of tablet-synced notebook & large PDF (even after restart!)
+    await srv.close();
+    srv = await startTestServer(tmpDir, 5000);
+    for (const d of srv.docs.values()) {
+      assert.equal(d.content, undefined, "After restart, docs must stay lazy on disk (no RAM pinning)");
+    }
+
+    const nbDownloadRes = await fetch(
+      `${srv.baseUrl}/ui/api/documents/${sampleTabletNotebookId}?type=rmdoc`,
+      { headers: { Authorization: `Bearer ${webToken}` } }
+    );
+    assert.equal(nbDownloadRes.status, 200);
+    const nbZipBuf = Buffer.from(await nbDownloadRes.arrayBuffer());
+    const nbEntries = readZipEntries(nbZipBuf);
+    assert.deepEqual(nbEntries.get(`${sampleTabletNotebookId}/p1.rm`), sharedRmBuf);
+
+    const pdfDownloadRes = await fetch(`${srv.baseUrl}/ui/api/documents/${largePdfDocId}`, {
+      headers: { Authorization: `Bearer ${webToken}` },
+    });
+    assert.equal(pdfDownloadRes.status, 200);
+    assert.deepEqual(Buffer.from(await pdfDownloadRes.arrayBuffer()), largePdfBuf);
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
