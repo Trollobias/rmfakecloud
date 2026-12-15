@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Push to rmfakecloud</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body class="popup-page">
+    <main class="popup-shell" aria-label="Push webpage PDF to rmfakecloud">
+      <header class="view-header">
+        <div class="header-titles">
+          <h1>rmfakecloud PDF</h1>
+          <p id="server-host" class="header-subtitle">Loading configuration...</p>
+        </div>
+        <div class="header-actions">
+          <button
+            id="theme-toggle-btn"
+            type="button"
+            class="btn-outline icon-only"
+            aria-label="Toggle dark or light theme"
+            title="Toggle theme"
+          >
+            <span id="theme-icon" aria-hidden="true">☾</span>
+          </button>
+          <button id="open-options-btn" type="button" class="btn-outline">Settings</button>
+        </div>
+      </header>
+
+      <form id="push-form" class="popup-body" novalidate>
+        <div class="tab-context">
+          <span class="tab-kicker">Active tab</span>
+          <p id="active-tab-title" class="tab-title">Loading active tab...</p>
+          <p id="active-tab-host" class="tab-host mono"></p>
+        </div>
+
+        <div id="preflight-banner" class="banner warning hidden" role="alert">
+          <svg class="banner-icon" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+            <path
+              fill-rule="evenodd"
+              d="M10 18a8 8 0 100-16 8 8 0 000 16zm-.75-5.25a.75.75 0 011.5 0v.5a.75.75 0 01-1.5 0v-.5zm0-6a.75.75 0 011.5 0v4a.75.75 0 01-1.5 0v-4z"
+              clip-rule="evenodd"
+            />
+          </svg>
+          <div class="banner-body">
+            <p id="preflight-title" class="banner-title"></p>
+            <p id="preflight-text" class="banner-text"></p>
+            <div id="preflight-actions" class="banner-actions hidden">
+              <button id="preflight-settings-btn" type="button" class="banner-link">
+                Open Settings
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="field-stack">
+          <div class="field">
+            <label for="pdf-filename">PDF filename</label>
+            <input
+              id="pdf-filename"
+              type="text"
+              class="input mono"
+              placeholder="article-title.pdf"
+              aria-describedby="pdf-filename-error"
+            />
+            <p id="pdf-filename-error" class="field-error hidden" role="alert"></p>
+          </div>
+
+          <div class="field">
+            <div class="label-row">
+              <label for="target-folder">Target folder</label>
+              <span class="label-hint">Optional override</span>
+            </div>
+            <input
+              id="target-folder"
+              type="text"
+              class="input mono"
+              placeholder="/Web Articles (root if empty)"
+              aria-describedby="target-folder-help target-folder-error"
+            />
+            <p id="target-folder-help" class="field-help">
+              Leave empty to upload to your root library.
+            </p>
+            <p id="target-folder-error" class="field-error hidden" role="alert"></p>
+          </div>
+        </div>
+
+        <div class="collapsible-wrap">
+          <button
+            id="advanced-toggle"
+            type="button"
+            class="collapsible-trigger"
+            aria-expanded="false"
+            aria-controls="advanced-panel"
+          >
+            <span>
+              Capture options
+              <span id="advanced-summary" class="collapsible-meta">· Standard print</span>
+            </span>
+            <span id="advanced-chevron" aria-hidden="true">▾</span>
+          </button>
+
+          <div id="advanced-panel" class="collapsible-panel hidden">
+            <label class="check-row">
+              <input id="opt-declutter" type="checkbox" />
+              <span class="check-copy">
+                <span class="check-title">Declutter page before capture</span>
+                <span class="check-desc">
+                  Temporarily hides nav bars, sidebars, and cookie banners; restored immediately after capture.
+                </span>
+              </span>
+            </label>
+
+            <label class="check-row">
+              <input id="opt-backgrounds" type="checkbox" checked />
+              <span class="check-copy">
+                <span class="check-title">Include background graphics</span>
+                <span class="check-desc">
+                  Preserves shaded blocks, diagrams, and table headers.
+                </span>
+              </span>
+            </label>
+
+            <div class="field">
+              <label for="opt-media">CSS media mode</label>
+              <select id="opt-media" class="select">
+                <option value="default">Standard print (default)</option>
+                <option value="print">Explicit print stylesheet</option>
+                <option value="screen">Emulate screen layout</option>
+              </select>
+            </div>
+
+            <div class="field-grid-2">
+              <div class="field">
+                <label for="opt-paper">Paper size</label>
+                <select id="opt-paper" class="select">
+                  <option value="a4">A4 (210 x 297 mm)</option>
+                  <option value="letter">US Letter (8.5 x 11 in)</option>
+                  <option value="remarkable">reMarkable (157 x 209 mm)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="opt-orientation">Orientation</label>
+                <select id="opt-orientation" class="select">
+                  <option value="portrait">Portrait</option>
+                  <option value="landscape">Landscape</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <button id="restore-capture-defaults" type="button" class="btn-text hidden">
+                Restore print defaults
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div id="status-banner" class="banner info hidden" role="status" aria-live="polite">
+          <span id="status-icon" class="banner-icon" aria-hidden="true"></span>
+          <div class="banner-body">
+            <p id="status-title" class="banner-title"></p>
+            <p id="status-detail" class="banner-text"></p>
+            <p id="status-meta" class="banner-text mono hidden"></p>
+            <div id="status-actions" class="banner-actions hidden">
+              <button id="status-settings-btn" type="button" class="banner-link hidden">
+                Open Settings
+              </button>
+              <button id="status-dismiss-btn" type="button" class="banner-link">Dismiss</button>
+            </div>
+          </div>
+        </div>
+
+        <button id="push-btn" type="submit" class="btn-primary full">Push PDF</button>
+      </form>
+    </main>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

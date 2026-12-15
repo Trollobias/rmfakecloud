@@ -17,6 +17,10 @@ import {
 } from "./server/storage";
 import { runLegacyImport } from "./server/legacyImporter";
 import { buildZipBuffer, readZipEntries } from "./server/zip";
+import {
+  buildConfiguredExtensionZip,
+  type PreconfiguredExtensionSettings,
+} from "./server/extensionBundle";
 import type {
   DocRecord,
   IntegrationRecord,
@@ -1425,6 +1429,7 @@ export function createApp(options: ServerOptions = {}) {
               "X-Requested-With",
               "X-RMFC-Folder",
               "X-RMFC-Tags",
+              "X-Filename",
               "X-Session-Token",
               "X-RMFC-Connection-Test",
               AUTH_HEADER_NAME,
@@ -3700,69 +3705,247 @@ export function createApp(options: ServerOptions = {}) {
     res.sendStatus(202);
   });
 
+  // Download ready-to-use Manifest V3 Chrome extension pre-configured for this server & user
+  const downloadExtensionHandler = (req: AuthedRequest, res: Response) => {
+    const user = req.currentUser!;
+    const source = req.method === "POST" && req.body && typeof req.body === "object"
+      ? req.body
+      : req.query || {};
+
+    const rawBaseUrl = String(source.baseUrl || "").trim().replace(/\/+$/, "");
+    let baseUrl = "";
+    if (rawBaseUrl) {
+      try {
+        const parsed = new URL(rawBaseUrl);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          res.status(400).json({ error: "Server URL must start with https:// or http://." });
+          return;
+        }
+        baseUrl = `${parsed.protocol}//${parsed.host}`;
+      } catch {
+        res.status(400).json({ error: "Invalid server Base URL." });
+        return;
+      }
+    } else {
+      const envStorage = (process.env.STORAGE_URL || "").trim();
+      if (envStorage) {
+        try {
+          const parsed = new URL(envStorage);
+          if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.host) {
+            baseUrl = `${parsed.protocol}//${parsed.host}`;
+          }
+        } catch {
+          // fall back to request origin
+        }
+      }
+      if (!baseUrl) {
+        const proto =
+          req.secure || String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim() === "https"
+            ? "https"
+            : "http";
+        const host = getRequestHost(req) || `localhost:${PORT}`;
+        baseUrl = `${proto}://${host}`;
+      }
+    }
+
+    const uploadPath = String(source.uploadPath || "/api/v1/upload").trim() || "/api/v1/upload";
+    if (!uploadPath.startsWith("/") || /\s/.test(uploadPath)) {
+      res.status(400).json({ error: "Upload path must start with '/' and contain no spaces." });
+      return;
+    }
+
+    const rawDefaultFolder = String(source.defaultFolder || "").trim();
+    if (rawDefaultFolder.includes("..") || /[\0\x00-\x1f\x7f<>:"|?*]/.test(rawDefaultFolder)) {
+      res.status(400).json({ error: "Default folder path contains invalid characters." });
+      return;
+    }
+    const collapsedFolder = rawDefaultFolder
+      .replace(/\\/g, "/")
+      .replace(/\/{2,}/g, "/")
+      .replace(/\/+$/, "");
+    const defaultFolder =
+      !collapsedFolder || collapsedFolder === "/"
+        ? ""
+        : collapsedFolder.startsWith("/")
+          ? collapsedFolder
+          : `/${collapsedFolder}`;
+
+    const requestedAuthMode = String(source.authMode || "bearer").trim().toLowerCase();
+    const authMode: "bearer" | "cookie" | "header" =
+      requestedAuthMode === "cookie" || requestedAuthMode === "header"
+        ? requestedAuthMode
+        : "bearer";
+
+    const rawHeaderName = String(
+      source.authHeaderName ||
+        process.env.RMFC_AUTH_HEADER_NAME ||
+        persistedConfig.authHeaderName ||
+        "X-Session-Token"
+    ).trim();
+    const authHeaderName = /^[A-Za-z0-9-]+$/.test(rawHeaderName)
+      ? rawHeaderName
+      : "X-Session-Token";
+
+    const httpMethod: "POST" | "PUT" =
+      String(source.httpMethod || "POST").toUpperCase() === "PUT" ? "PUT" : "POST";
+    const uploadFormat: "multipart" | "raw-pdf" =
+      String(source.uploadFormat || "multipart") === "raw-pdf" ? "raw-pdf" : "multipart";
+
+    const rawFileField = String(source.fileFieldName || "file").trim();
+    const fileFieldName = /^[A-Za-z0-9_-]{1,64}$/.test(rawFileField) ? rawFileField : "file";
+    const rawFolderField = String(source.folderFieldName || "parent").trim();
+    const folderFieldName = /^[A-Za-z0-9_-]{1,64}$/.test(rawFolderField) ? rawFolderField : "parent";
+
+    let authToken = "";
+    if (authMode === "bearer" || authMode === "header") {
+      const extClaims: WebClaims = {
+        UserID: user.id,
+        BrowserID: `ext-${crypto.randomUUID()}`,
+        Email: user.email,
+        scopes: user.sync15 ? "sync15" : "",
+        Roles: user.isAdmin ? [ADMIN_ROLE] : ["User"],
+      };
+      authToken = jwt.sign(extClaims, JWT_SECRET, {
+        algorithm: "HS256",
+        expiresIn: (process.env.EXTENSION_TOKEN_TTL || "180d") as jwt.SignOptions["expiresIn"],
+        issuer: JWT_ISSUER,
+        audience: [WEB_USAGE],
+      });
+    }
+
+    const extensionSettings: PreconfiguredExtensionSettings = {
+      baseUrl,
+      uploadPath,
+      httpMethod,
+      uploadFormat,
+      fileFieldName,
+      folderFieldName,
+      defaultFolder,
+      authMode,
+      authToken,
+      authHeaderName,
+      customHeaders: "",
+      rememberLastFolder: true,
+      lastUsedFolder: "",
+    };
+
+    try {
+      const extensionDir = path.join(__dirname, "chrome-extension");
+      const zipBuffer = buildConfiguredExtensionZip(extensionDir, extensionSettings, {
+        username: user.id,
+      });
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      res.setHeader("Pragma", "no-cache");
+      res.setHeader("Content-Type", "application/zip");
+      res.setHeader(
+        "Content-Disposition",
+        'attachment; filename="rmfakecloud-pdf-pusher.zip"'
+      );
+      res.setHeader("X-RMFC-Extension-Configured", "true");
+      res.send(zipBuffer);
+    } catch (err) {
+      console.error("[extension-download] Failed to package extension:", err);
+      res.status(500).json({ error: "Unable to package Chrome extension archive." });
+    }
+  };
+
+  uiApi.get("/extension/download", downloadExtensionHandler);
+  uiApi.post("/extension/download", downloadExtensionHandler);
+
   app.use("/ui/api", uiApi);
 
-  // Extension PDF upload endpoint (default uploadPath: /api/v1/upload)
-  app.post(
-    "/api/v1/upload",
-    authMiddleware,
-    upload.array("file"),
-    (req: AuthedRequest, res) => {
-      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-      const uid = req.currentUser!.id;
-      const rawFolder = String(
-        req.body?.folder ??
-          req.body?.parent ??
-          req.get("x-rmfc-folder") ??
-          ""
-      );
-      const createMissingFolders =
-        String(req.body?.createMissingFolders ?? "true") !== "false";
-      const overwrite = String(req.body?.overwrite ?? "false") === "true";
+  // Extension PDF upload endpoint (supports POST & PUT, multipart/form-data & raw application/pdf)
+  const rawPdfBodyParser = express.raw({
+    type: ["application/pdf", "application/octet-stream"],
+    limit: "100mb",
+  });
+  const extensionUploadBodyMiddleware = (
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ) => {
+    const contentType = String(req.headers["content-type"] || "").toLowerCase();
+    if (contentType.includes("multipart/form-data")) {
+      upload.any()(req, res, next);
+      return;
+    }
+    rawPdfBodyParser(req, res, next);
+  };
 
-      const resolved = resolveOrCreateFolderPath(uid, rawFolder, createMissingFolders);
-      if (resolved.invalid) {
-        res.status(400).json({ error: resolved.invalid });
-        return;
-      }
-      if (resolved.notFound) {
-        res.status(404).json({ error: "Target folder was not found" });
-        return;
-      }
-      if (resolved.parentId === "trash") {
-        res.status(400).json({ error: "Cannot upload files directly into Trash" });
-        return;
-      }
+  const extensionUploadHandler = (req: AuthedRequest, res: Response) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    const uid = req.currentUser!.id;
+    const bodyObj =
+      req.body && typeof req.body === "object" && !Buffer.isBuffer(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
+    const rawFolder = String(
+      bodyObj.folder ??
+        bodyObj.parent ??
+        req.get("x-rmfc-folder") ??
+        ""
+    );
+    const createMissingFolders =
+      String(bodyObj.createMissingFolders ?? "true") !== "false";
+    const overwrite = String(bodyObj.overwrite ?? "false") === "true";
 
-      const files = (req.files as Express.Multer.File[]) || [];
-      if (!files.length) {
-        res.status(400).json({ error: "No PDF file uploaded in form field 'file'" });
-        return;
-      }
+    const resolved = resolveOrCreateFolderPath(uid, rawFolder, createMissingFolders);
+    if (resolved.invalid) {
+      res.status(400).json({ error: resolved.invalid });
+      return;
+    }
+    if (resolved.notFound) {
+      res.status(404).json({ error: "Target folder was not found" });
+      return;
+    }
+    if (resolved.parentId === "trash") {
+      res.status(400).json({ error: "Cannot upload files directly into Trash" });
+      return;
+    }
 
+    const files = (req.files as Express.Multer.File[]) || [];
+    let fileBuffer: Buffer;
+    let fileSize: number;
+    let requestedFilename: string;
+
+    if (files.length > 0) {
       const file = files[0];
-      const requestedFilename = String(
-        req.body?.filename || file.originalname || "document.pdf"
+      fileBuffer = file.buffer;
+      fileSize = file.size;
+      requestedFilename = String(
+        bodyObj.filename || file.originalname || "document.pdf"
       );
-      if (/[\0\x00-\x1f\x7f]/.test(requestedFilename)) {
-        res.status(400).json({ error: "Invalid characters in filename" });
-        return;
-      }
+    } else if (Buffer.isBuffer(req.body) && req.body.length > 0) {
+      fileBuffer = req.body;
+      fileSize = req.body.length;
+      requestedFilename = String(
+        req.get("x-filename") || req.query?.filename || "document.pdf"
+      );
+    } else {
+      res.status(400).json({ error: "No PDF file uploaded in form field 'file'" });
+      return;
+    }
 
-      const strippedName = path.posix.basename(requestedFilename.replace(/\\/g, "/"));
-      const ext = path.posix.extname(strippedName).toLowerCase() || ".pdf";
-      if (!ALLOWED_EXTENSIONS.has(ext)) {
-        res.status(400).json({
-          error: "Unsupported file type. Allowed extensions: .pdf, .epub, .rmdoc, .zip",
-        });
-        return;
-      }
-      if (!validateUploadMagicBytes(ext, file.buffer)) {
-        res.status(422).json({
-          error: "File content does not match a valid PDF document",
-        });
-        return;
-      }
+    if (/[\0\x00-\x1f\x7f]/.test(requestedFilename)) {
+      res.status(400).json({ error: "Invalid characters in filename" });
+      return;
+    }
+
+    const strippedName = path.posix.basename(requestedFilename.replace(/\\/g, "/"));
+    const ext = path.posix.extname(strippedName).toLowerCase() || ".pdf";
+    if (!ALLOWED_EXTENSIONS.has(ext)) {
+      res.status(400).json({
+        error: "Unsupported file type. Allowed extensions: .pdf, .epub, .rmdoc, .zip",
+      });
+      return;
+    }
+    if (!validateUploadMagicBytes(ext, fileBuffer)) {
+      res.status(422).json({
+        error: "File content does not match a valid PDF document",
+      });
+      return;
+    }
+    const file = { buffer: fileBuffer, size: fileSize };
 
       const rawBaseName = strippedName.toLowerCase().endsWith(ext)
         ? strippedName.slice(0, -ext.length)
@@ -3795,7 +3978,7 @@ export function createApp(options: ServerOptions = {}) {
 
       const uploadTags = normalizeTags([
         ...normalizeTags(req.get("x-rmfc-tags")),
-        ...normalizeTags(req.body?.tags),
+        ...normalizeTags(bodyObj.tags),
       ]);
 
       if (existing && overwrite) {
@@ -3861,8 +4044,10 @@ export function createApp(options: ServerOptions = {}) {
         size: rec.size,
         tags: rec.tags,
       });
-    }
-  );
+  };
+
+  app.post("/api/v1/upload", authMiddleware, extensionUploadBodyMiddleware, extensionUploadHandler);
+  app.put("/api/v1/upload", authMiddleware, extensionUploadBodyMiddleware, extensionUploadHandler);
 
   // Authenticated tablet sync metadata routes (preserves tags across .metadata sync)
   app.get("/document-storage/json/2/docs", authMiddleware, (req: AuthedRequest, res) => {

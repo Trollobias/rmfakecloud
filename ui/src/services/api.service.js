@@ -529,6 +529,25 @@ class ApiServices {
       headers: this.header(),
     }).then((r) => handleError(r));
   }
+
+  async downloadExtensionZip(config = {}) {
+    const r = await fetch(`${constants.ROOT_URL}/extension/download`, {
+      method: "POST",
+      credentials: "include",
+      headers: this.header(),
+      body: JSON.stringify(config),
+    });
+    if (!r.ok) {
+      await handleError(r);
+    }
+    const blob = await r.blob();
+    const disp = r.headers.get("Content-Disposition") || "";
+    const match = disp.match(/filename="([^"]+)"/i);
+    return {
+      blob,
+      filename: (match && match[1]) || "rmfakecloud-pdf-pusher.zip",
+    };
+  }
 }
 
 function notifyUnauthorized() {

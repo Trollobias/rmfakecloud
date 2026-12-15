@@ -22,6 +22,7 @@ COPY --from=builder /app/package.json ./
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/server.ts ./
 COPY --from=builder /app/server ./server
+COPY --from=builder /app/chrome-extension ./chrome-extension
 COPY --from=builder /app/ui/package.json ./ui/package.json
 COPY --from=builder /app/ui/dist ./ui/dist
 

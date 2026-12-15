@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { createApp } from "../server";
+import { readZipEntries } from "../server/zip";
 import {
   buildAuthHeaders,
   createSamplePdfBytes,
@@ -390,4 +391,142 @@ test("HTTP and transport error diagnostics provide actionable hints for all fail
   const netDiag = mapTransportErrorToDiagnostic(new TypeError("Failed to fetch"), 45_000);
   assert.equal(netDiag.code, "NETWORK_ERROR");
   assert.ok(netDiag.actionHint.length > 0);
+});
+
+test("pre-configured Chrome extension ZIP download includes manifest, PNG icons, working token, and supports raw-PDF PUT uploads", async () => {
+  await withServer(
+    {
+      jwtSecret: "extension-download-secret-key-at-least-32-chars!!",
+      seedEnvAdmin: { user: "admin", pass: "AdminPass!1234" },
+    },
+    async (baseUrl) => {
+      // Unauthenticated download fails closed
+      const unauth = await fetch(`${baseUrl}/ui/api/extension/download`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      assert.equal(unauth.status, 401);
+
+      const loginRes = await fetch(`${baseUrl}/ui/api/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "admin", password: "AdminPass!1234" }),
+      });
+      const adminToken = await loginRes.text();
+
+      // 1. Download pre-configured Bearer ZIP
+      const zipRes = await fetch(`${baseUrl}/ui/api/extension/download`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          baseUrl,
+          defaultFolder: "/Saved Web",
+          authMode: "bearer",
+        }),
+      });
+      assert.equal(zipRes.status, 200);
+      assert.match(zipRes.headers.get("content-type") || "", /application\/zip/);
+      assert.match(zipRes.headers.get("cache-control") || "", /no-store/);
+
+      const zipBuf = Buffer.from(await zipRes.arrayBuffer());
+      const entries = readZipEntries(zipBuf);
+
+      for (const requiredFile of [
+        "manifest.json",
+        "background.js",
+        "shared.js",
+        "popup.html",
+        "popup.js",
+        "options.html",
+        "options.js",
+        "styles.css",
+        "README.txt",
+        "icons/icon-16.png",
+        "icons/icon-32.png",
+        "icons/icon-48.png",
+        "icons/icon-128.png",
+      ]) {
+        assert.ok(entries.has(requiredFile), `Missing ${requiredFile} in extension ZIP`);
+      }
+
+      // Verify manifest JSON is valid MV3 and PNG icons have valid PNG magic headers
+      const manifest = JSON.parse(entries.get("manifest.json")!.toString("utf8"));
+      assert.equal(manifest.manifest_version, 3);
+      assert.equal(manifest.name, "rmfakecloud PDF Pusher");
+      for (const sz of [16, 32, 48, 128]) {
+        const iconBuf = entries.get(`icons/icon-${sz}.png`)!;
+        assert.equal(iconBuf.subarray(0, 4).toString("hex"), "89504e47");
+      }
+
+      // Extract serialized DEFAULT_SETTINGS from shared.js
+      const sharedJs = entries.get("shared.js")!.toString("utf8");
+      const match = sharedJs.match(/export const DEFAULT_SETTINGS = (\{[\s\S]*?\n\});/);
+      assert.ok(match && match[1], "DEFAULT_SETTINGS must be present in shared.js");
+      const embeddedDefaults = JSON.parse(match[1]) as {
+        baseUrl: string;
+        uploadPath: string;
+        defaultFolder: string;
+        authMode: string;
+        authToken: string;
+      };
+      assert.equal(embeddedDefaults.baseUrl, baseUrl);
+      assert.equal(embeddedDefaults.uploadPath, "/api/v1/upload");
+      assert.equal(embeddedDefaults.defaultFolder, "/Saved Web");
+      assert.equal(embeddedDefaults.authMode, "bearer");
+      assert.equal(embeddedDefaults.authToken.split(".").length, 3);
+
+      // Verify the embedded Bearer token works against the server's connection probe & raw-PDF PUT upload
+      const probeRes = await fetch(`${baseUrl}/`, {
+        headers: {
+          Authorization: `Bearer ${embeddedDefaults.authToken}`,
+          "X-RMFC-Connection-Test": "1",
+        },
+      });
+      assert.equal(probeRes.status, 200);
+      const probeBody = (await probeRes.json()) as { ok: boolean; user: string };
+      assert.equal(probeBody.ok, true);
+      assert.equal(probeBody.user, "admin");
+
+      const samplePdf = Buffer.from(createSamplePdfBytes("Raw PUT Extension Test"));
+      const rawPutRes = await fetch(`${baseUrl}/api/v1/upload`, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${embeddedDefaults.authToken}`,
+          "Content-Type": "application/pdf",
+          "X-Filename": "Raw PUT Article.pdf",
+          "X-RMFC-Folder": "/Saved Web",
+        },
+        body: samplePdf,
+      });
+      assert.equal(rawPutRes.status, 201);
+      const putJson = (await rawPutRes.json()) as { filename: string; folder: string };
+      assert.equal(putJson.filename, "Raw PUT Article.pdf");
+      assert.equal(putJson.folder, "/Saved Web");
+
+      // 2. Download cookie-mode ZIP and verify NO token is embedded
+      const cookieZipRes = await fetch(`${baseUrl}/ui/api/extension/download`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          baseUrl,
+          authMode: "cookie",
+        }),
+      });
+      assert.equal(cookieZipRes.status, 200);
+      const cookieEntries = readZipEntries(Buffer.from(await cookieZipRes.arrayBuffer()));
+      const cookieShared = cookieEntries.get("shared.js")!.toString("utf8");
+      const cookieMatch = cookieShared.match(/export const DEFAULT_SETTINGS = (\{[\s\S]*?\n\});/);
+      assert.ok(cookieMatch && cookieMatch[1]);
+      const cookieDefaults = JSON.parse(cookieMatch[1]) as { authMode: string; authToken: string };
+      assert.equal(cookieDefaults.authMode, "cookie");
+      assert.equal(cookieDefaults.authToken, "");
+    }
+  );
 });

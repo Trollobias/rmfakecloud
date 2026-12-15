@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "rmfakecloud PDF Pusher",
+  "version": "1.0.0",
+  "description": "Capture the active webpage as a PDF using Chrome DevTools Protocol (1.3) and upload it directly to your rmfakecloud server fork.",
+  "permissions": [
+    "activeTab",
+    "debugger",
+    "storage",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Push webpage PDF to rmfakecloud",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  }
+}

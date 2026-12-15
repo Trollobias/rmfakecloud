@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>rmfakecloud PDF Pusher — Settings</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body class="options-page">
+    <main class="options-shell" aria-label="rmfakecloud PDF Pusher settings">
+      <header class="view-header">
+        <div class="header-titles">
+          <h1>Extension Settings</h1>
+          <p class="header-subtitle">
+            Customize your rmfakecloud fork endpoint, payload format, authentication, and defaults right inside Chrome.
+          </p>
+        </div>
+      </header>
+
+      <div class="options-body">
+        <!-- Section 1: Immediate-Effect Preferences (switches ONLY here, never paired with Save) -->
+        <section class="section-block" aria-labelledby="prefs-heading">
+          <div class="section-head">
+            <div>
+              <h2 id="prefs-heading">Preferences</h2>
+              <p class="section-desc">Changes below apply and save immediately.</p>
+            </div>
+            <span id="immediate-toast" class="immediate-toast" role="status" aria-live="polite"></span>
+          </div>
+
+          <div class="field-stack">
+            <div class="switch-row">
+              <div class="switch-copy">
+                <label for="dark-theme-switch" class="switch-label">Dark theme</label>
+                <p id="theme-mode-desc" class="switch-desc">Following system preference.</p>
+              </div>
+              <div class="switch-controls">
+                <button id="use-system-theme-btn" type="button" class="btn-text hidden">
+                  Use system
+                </button>
+                <button
+                  id="dark-theme-switch"
+                  type="button"
+                  role="switch"
+                  aria-checked="false"
+                  class="switch-btn"
+                >
+                  <span class="switch-thumb" aria-hidden="true"></span>
+                </button>
+              </div>
+            </div>
+
+            <div class="switch-row">
+              <div class="switch-copy">
+                <label for="remember-folder-switch" class="switch-label">
+                  Remember last popup folder override
+                </label>
+                <p class="switch-desc">
+                  Pre-fills the popup folder field with the last destination used after a successful upload.
+                </p>
+              </div>
+              <button
+                id="remember-folder-switch"
+                type="button"
+                role="switch"
+                aria-checked="true"
+                class="switch-btn"
+              >
+                <span class="switch-thumb" aria-hidden="true"></span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Section 2: Server, Fork Payload & Auth Form (paired with Save Settings primary CTA) -->
+        <form id="settings-form" class="field-stack" novalidate>
+          <section class="section-block" aria-labelledby="server-heading">
+            <div class="section-head">
+              <div>
+                <h2 id="server-heading">Server &amp; Fork Upload API</h2>
+                <p class="section-desc">
+                  Adapt the endpoint path, HTTP verb, and request body to match any rmfakecloud fork.
+                </p>
+              </div>
+            </div>
+
+            <div class="field-stack">
+              <div class="field">
+                <label for="base-url">rmfakecloud base URL</label>
+                <input
+                  id="base-url"
+                  type="url"
+                  class="input mono"
+                  placeholder="https://cloud.example.com"
+                  aria-describedby="base-url-help base-url-error"
+                />
+                <p id="base-url-help" class="field-help">
+                  Root origin of your self-hosted rmfakecloud server (without a trailing slash).
+                </p>
+                <p id="base-url-error" class="field-error hidden" role="alert"></p>
+              </div>
+
+              <div class="field-grid-2">
+                <div class="field">
+                  <label for="upload-path">Upload endpoint path</label>
+                  <input
+                    id="upload-path"
+                    type="text"
+                    class="input mono"
+                    placeholder="/api/v1/upload"
+                    aria-describedby="upload-path-error"
+                  />
+                  <p id="upload-path-error" class="field-error hidden" role="alert"></p>
+                </div>
+
+                <div class="field">
+                  <label for="default-folder">Default target folder (optional)</label>
+                  <input
+                    id="default-folder"
+                    type="text"
+                    class="input mono"
+                    placeholder="/Web Articles"
+                    aria-describedby="default-folder-error"
+                  />
+                  <p id="default-folder-error" class="field-error hidden" role="alert"></p>
+                </div>
+              </div>
+
+              <div class="field-grid-2">
+                <div class="field">
+                  <label for="http-method">HTTP method</label>
+                  <select id="http-method" class="select">
+                    <option value="POST">POST (default)</option>
+                    <option value="PUT">PUT</option>
+                  </select>
+                </div>
+
+                <div class="field">
+                  <label for="upload-format">Upload body format</label>
+                  <select id="upload-format" class="select">
+                    <option value="multipart">Multipart form-data (default)</option>
+                    <option value="raw-pdf">Raw PDF binary (application/pdf)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div id="multipart-fields-row" class="field-grid-2">
+                <div class="field">
+                  <label for="file-field-name">Multipart file field name</label>
+                  <input id="file-field-name" type="text" class="input mono" placeholder="file" />
+                </div>
+
+                <div class="field">
+                  <label for="folder-field-name">Multipart folder field name</label>
+                  <input id="folder-field-name" type="text" class="input mono" placeholder="parent" />
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="section-block" aria-labelledby="auth-heading">
+            <div class="section-head">
+              <div>
+                <h2 id="auth-heading">Authentication &amp; Custom Headers</h2>
+                <p class="section-desc">
+                  Credentials are stored locally in chrome.storage.local and sent only to your configured server.
+                </p>
+              </div>
+            </div>
+
+            <div class="field-stack">
+              <div class="field">
+                <label for="auth-mode">Authentication method</label>
+                <select id="auth-mode" class="select">
+                  <option value="bearer">Bearer token (Authorization header)</option>
+                  <option value="cookie">Browser session cookie (credentials: include)</option>
+                  <option value="header">Custom HTTP auth header</option>
+                  <option value="basic">HTTP Basic credentials (username:password)</option>
+                  <option value="none">None (trusted local network / reverse proxy)</option>
+                </select>
+              </div>
+
+              <div id="auth-header-name-wrap" class="field hidden">
+                <label for="auth-header-name">Custom auth header name</label>
+                <input
+                  id="auth-header-name"
+                  type="text"
+                  class="input mono"
+                  placeholder="X-Session-Token"
+                  aria-describedby="auth-header-name-error"
+                />
+                <p id="auth-header-name-error" class="field-error hidden" role="alert"></p>
+              </div>
+
+              <div id="auth-token-wrap" class="field">
+                <label id="auth-token-label" for="auth-token">Bearer / session token</label>
+                <div class="input-secret-wrap">
+                  <input
+                    id="auth-token"
+                    type="password"
+                    autocomplete="off"
+                    class="input mono"
+                    placeholder="Paste token from rmfakecloud"
+                    aria-describedby="auth-token-error"
+                  />
+                  <button id="toggle-secret-btn" type="button" class="secret-toggle">Show</button>
+                </div>
+                <p id="auth-token-error" class="field-error hidden" role="alert"></p>
+              </div>
+
+              <div id="cookie-info-note" class="info-note hidden">
+                Uploads will use <code class="mono">credentials: "include"</code> so Chrome sends
+                your active session cookie for the configured host. Sign in to rmfakecloud in a
+                browser tab first.
+              </div>
+
+              <div class="field">
+                <div class="label-row">
+                  <label for="custom-headers">Additional HTTP headers</label>
+                  <span class="label-hint">Optional, one per line</span>
+                </div>
+                <textarea
+                  id="custom-headers"
+                  class="textarea mono"
+                  placeholder="X-Custom-Client: chrome-mv3"
+                  aria-describedby="custom-headers-error"
+                ></textarea>
+                <p id="custom-headers-error" class="field-error hidden" role="alert"></p>
+              </div>
+            </div>
+          </section>
+
+          <div id="feedback-banner" class="banner success hidden" role="status" aria-live="polite">
+            <span id="feedback-icon" class="banner-icon" aria-hidden="true">✓</span>
+            <div class="banner-body">
+              <p id="feedback-title" class="banner-title"></p>
+              <p id="feedback-text" class="banner-text"></p>
+              <p id="feedback-hint" class="banner-text hidden"></p>
+            </div>
+          </div>
+
+          <div class="action-row">
+            <div class="action-row-left">
+              <button id="save-btn" type="submit" class="btn-primary">Save Settings</button>
+              <button id="test-btn" type="button" class="btn-outline lg">Test Connection</button>
+            </div>
+            <button id="reset-btn" type="button" class="btn-text">Reset defaults</button>
+          </div>
+        </form>
+      </div>
+    </main>
+    <script type="module" src="options.js"></script>
+  </body>
+</html>
