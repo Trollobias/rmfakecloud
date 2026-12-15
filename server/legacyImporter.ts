@@ -16,7 +16,7 @@ import type {
   UserRecord,
 } from "./types";
 
-const RESERVED_DIRS = new Set(["state", "files", "tmp"]);
+const RESERVED_DIRS = new Set(["state", "files", "tmp", "sync"]);
 const LEGACY_DOC_EXTENSIONS = new Set([".pdf", ".epub", ".rmdoc", ".zip"]);
 
 export interface LegacyImportContext {
@@ -1335,6 +1335,7 @@ export function runLegacyImport(ctx: LegacyImportContext): LegacyImportSummary {
       path.resolve(store.stateDir),
       path.resolve(store.filesDir),
       path.resolve(store.tmpDir),
+      path.resolve(store.dataDir, "sync"),
     ]);
     pruneEmptyLegacyDirs(rootDir, protectedRoots);
   }

@@ -21,6 +21,13 @@ import {
   buildConfiguredExtensionZip,
   type PreconfiguredExtensionSettings,
 } from "./server/extensionBundle";
+import {
+  Sync15Engine,
+  computeCrc32cBase64,
+  sanitizeBlobId,
+  signBlobUrlParams,
+  verifyBlobUrlParams,
+} from "./server/sync15";
 import type {
   DocRecord,
   IntegrationRecord,
@@ -57,28 +64,6 @@ function generatePairingCode(): string {
     out += PAIRING_CODE_ALPHABET[crypto.randomInt(PAIRING_CODE_ALPHABET.length)];
   }
   return out;
-}
-
-const CRC32C_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let i = 0; i < 256; i += 1) {
-    let crc = i;
-    for (let j = 0; j < 8; j += 1) {
-      crc = (crc & 1) !== 0 ? (crc >>> 1) ^ 0x82f63b78 : crc >>> 1;
-    }
-    table[i] = crc >>> 0;
-  }
-  return table;
-})();
-
-function computeCrc32cBase64(buf: Buffer): string {
-  let crc = 0xffffffff;
-  for (let i = 0; i < buf.length; i += 1) {
-    crc = CRC32C_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
-  }
-  const out = Buffer.alloc(4);
-  out.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 0);
-  return out.toString("base64");
 }
 
 function resolveJwtSecret(dataDir?: string): string {
@@ -692,6 +677,7 @@ export function createApp(options: ServerOptions = {}) {
   let store: PersistentStore | null = null;
   let persistedConfig: PersistedServerConfig = {};
   let legacyImportSummary: LegacyImportSummary | null = null;
+  let sync15!: Sync15Engine;
 
   const importEnabled =
     options.legacyImportEnabled ??
@@ -699,7 +685,7 @@ export function createApp(options: ServerOptions = {}) {
 
   function runPendingLegacyImport(): LegacyImportSummary | undefined {
     if (!store) return undefined;
-    return runLegacyImport({
+    const summary = runLegacyImport({
       store,
       users,
       docs,
@@ -711,6 +697,12 @@ export function createApp(options: ServerOptions = {}) {
       sanitizeUid,
       hashPassword,
     });
+    if (sync15) {
+      for (const u of users.values()) {
+        sync15.ensureUserSyncedFromDocs(u.id, docs);
+      }
+    }
+    return summary;
   }
 
   if (configuredDataDir.trim()) {
@@ -722,6 +714,15 @@ export function createApp(options: ServerOptions = {}) {
       passcodeResets,
     });
     legacyImportSummary = runPendingLegacyImport() ?? null;
+  }
+
+  sync15 = new Sync15Engine({
+    dataDir: store ? store.dataDir : null,
+    schemaVersion: process.env.HASH_SCHEMA_VERSION === "4" ? "4" : "3",
+    createFallbackPdf: createSamplePdf,
+  });
+  for (const u of users.values()) {
+    sync15.ensureUserSyncedFromDocs(u.id, docs);
   }
 
   const JWT_SECRET =
@@ -753,13 +754,25 @@ export function createApp(options: ServerOptions = {}) {
   }
 
   function persistDoc(doc: DocRecord, includeBinary = false) {
-    if (!store) return;
-    if (includeBinary) {
-      store.saveDocBinaryAndMeta(doc);
-    } else {
-      store.saveDocMetadataOnly(doc);
+    if (store) {
+      if (includeBinary) {
+        store.saveDocBinaryAndMeta(doc);
+      } else {
+        store.saveDocMetadataOnly(doc);
+      }
+      store.saveDocsMeta(docs);
     }
-    store.saveDocsMeta(docs);
+    try {
+      sync15.applyWebChanges(doc.userId, {
+        upserts: [{ doc, includeBinary }],
+      });
+    } catch (err) {
+      console.warn(
+        `[sync15] Failed to update hash tree for doc ${doc.id}: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
   }
 
   function removeDocFiles(docId: string) {
@@ -793,7 +806,7 @@ export function createApp(options: ServerOptions = {}) {
       tags: [],
     };
     docs.set(folderId, folderRec);
-    persistDoc(folderRec, false);
+    store?.saveDocMetadataOnly(folderRec);
 
     const welcomePdf = createSamplePdf("Welcome to rmfakecloud", [
       "Your self-hosted reMarkable Cloud instance is running.",
@@ -820,7 +833,7 @@ export function createApp(options: ServerOptions = {}) {
       content: welcomePdf,
     };
     docs.set(welcomeId, welcomeRec);
-    persistDoc(welcomeRec, true);
+    store?.saveDocBinaryAndMeta(welcomeRec);
 
     const notesPdf = createSamplePdf("Scratchpad Notes", [
       "Sample PDF document stored in your rmfakecloud root folder.",
@@ -841,7 +854,24 @@ export function createApp(options: ServerOptions = {}) {
       content: notesPdf,
     };
     docs.set(notesId, notesRec);
-    persistDoc(notesRec, true);
+    store?.saveDocBinaryAndMeta(notesRec);
+    store?.saveDocsMeta(docs);
+
+    try {
+      sync15.applyWebChanges(userId, {
+        upserts: [
+          { doc: folderRec, includeBinary: false },
+          { doc: welcomeRec, includeBinary: true },
+          { doc: notesRec, includeBinary: true },
+        ],
+      });
+    } catch (err) {
+      console.warn(
+        `[sync15] Failed to seed Sync 1.5 hash tree for user=${userId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
   }
 
   const envUser =
@@ -1391,25 +1421,56 @@ export function createApp(options: ServerOptions = {}) {
   });
 
   app.use(cookieParser());
-  app.use(
-    express.json({
-      limit: "1mb",
-      type: ["application/json", "application/csp-report"],
-    })
-  );
-  app.use(
-    "/token",
-    express.text({ limit: "64kb", type: "*/*" }),
-    (req, _res, next) => {
+  const globalJsonParser = express.json({
+    limit: "1mb",
+    type: ["application/json", "application/csp-report"],
+  });
+  app.use((req, res, next) => {
+    // Raw binary blob upload endpoints must receive exact unmodified bytes
+    // (never JSON-parsed, which would corrupt whitespace/hashes or yield empty buffers).
+    if (
+      req.method === "PUT" &&
+      (req.path === "/blobstorage" || /^\/sync\/v[234]\/files\/[^/]+$/.test(req.path))
+    ) {
+      next();
+      return;
+    }
+    globalJsonParser(req, res, next);
+  });
+  const tolerantJsonTextParser = express.text({ limit: "256kb", type: () => true });
+  const parseJsonFallback = (req: Request, res: Response, next: NextFunction) => {
+    if (req.body && typeof req.body === "object" && !Buffer.isBuffer(req.body)) {
+      next();
+      return;
+    }
+    tolerantJsonTextParser(req, res, (err) => {
+      if (err) {
+        next(err);
+        return;
+      }
       if (typeof req.body === "string" && req.body.trim().startsWith("{")) {
         try {
           req.body = JSON.parse(req.body);
         } catch {
-          // leave as string; route handler will reject cleanly
+          // leave as string; route handler will validate cleanly
         }
       }
       next();
-    }
+    });
+  };
+  app.use("/token", parseJsonFallback);
+  app.use(
+    [
+      "/sync/v3/root",
+      "/sync/v4/root",
+      "/sync/v3/check-files",
+      "/sync/v2/signed-urls",
+      "/sync/v2/sync-complete",
+      "/sync/reports/v1",
+      "/api/v1/signed-urls",
+      "/api/v1/sync-complete",
+    ],
+    parseJsonFallback
   );
 
   // Strict origin allowlist CORS
@@ -3301,6 +3362,21 @@ export function createApp(options: ServerOptions = {}) {
           store?.saveDocBinaryAndMeta(ow.next);
         }
         store?.saveDocsMeta(docs);
+        try {
+          sync15.applyWebChanges(uid, {
+            upserts: [
+              ...stagedFolders.map((doc) => ({ doc, includeBinary: false })),
+              ...stagedNewDocs.map((doc) => ({ doc, includeBinary: true })),
+              ...stagedOverwrites.map((ow) => ({ doc: ow.next, includeBinary: true })),
+            ],
+          });
+        } catch (syncErr) {
+          console.warn(
+            `[sync15] Failed to update hash tree after folder upload: ${
+              syncErr instanceof Error ? syncErr.message : String(syncErr)
+            }`
+          );
+        }
       } catch (err) {
         for (const id of committedNewIds) {
           docs.delete(id);
@@ -3376,6 +3452,15 @@ export function createApp(options: ServerOptions = {}) {
       removeDocFiles(id);
     }
     persistDocsMeta();
+    try {
+      sync15.applyWebChanges(uid, { deletes: Array.from(toDelete) });
+    } catch (syncErr) {
+      console.warn(
+        `[sync15] Failed to remove deleted docs from hash tree: ${
+          syncErr instanceof Error ? syncErr.message : String(syncErr)
+        }`
+      );
+    }
     res.sendStatus(200);
   });
 
@@ -4178,127 +4263,207 @@ export function createApp(options: ServerOptions = {}) {
     res.json(toRemarkableMetadata(doc));
   });
 
-  // Sync 1.5 / v3 / v4 root and blob read endpoints for initial pairing & sync handshakes
-  function buildUserSync15Snapshot(uid: string) {
-    const blobs = new Map<string, { data: Buffer; contentType: string }>();
-    const addBlob = (data: Buffer | string, contentType = "application/octet-stream"): string => {
-      const buf = typeof data === "string" ? Buffer.from(data, "utf8") : data;
-      const hash = crypto.createHash("sha256").update(buf).digest("hex");
-      blobs.set(hash, { data: buf, contentType });
-      return hash;
+  // Upstream-compatible Sync 1.5 / v2 / v3 / v4 + HMAC-signed /blobstorage endpoints
+  const SYNC_SCHEMA_VERSION = 3;
+  const SIGNED_URL_TTL_SECONDS = 5 * 60;
+  const rawBlobBodyParser = express.raw({ type: () => true, limit: "200mb" });
+
+  function buildSignedBlobUrl(
+    req: Request,
+    uid: string,
+    blobId: string,
+    scope: "read" | "write"
+  ): { url: string; expires: string } {
+    const { storageUrl } = resolveCloudHost(req);
+    const expUnix = Math.floor(Date.now() / 1000) + SIGNED_URL_TTL_SECONDS;
+    const expStr = String(expUnix);
+    const signature = signBlobUrlParams(JWT_SECRET, uid, blobId, expStr, scope);
+    const qs = new URLSearchParams({
+      uid,
+      blobid: blobId,
+      exp: expStr,
+      signature,
+      scope,
+    });
+    return {
+      url: `${storageUrl}/blobstorage?${qs.toString()}`,
+      expires: new Date(expUnix * 1000).toISOString(),
     };
+  }
 
-    const userDocs = Array.from(docs.values())
-      .filter((d) => d.userId === uid)
-      .sort((a, b) => a.id.localeCompare(b.id));
+  function reconcileCommittedRoot(uid: string, rootHash: string) {
+    try {
+      const summary = sync15.reconcileTabletRootIntoDocs(uid, rootHash, docs, store);
+      console.log(
+        `[sync15] reconciled user=${uid} root=${rootHash.slice(0, 12)} upserted=${summary.upserted} removed=${summary.removed}`
+      );
+    } catch (err) {
+      console.warn(
+        `[sync15] Failed to reconcile committed root for user=${uid}: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
+  }
 
-    const rootLines: string[] = ["3"];
-    for (const d of userDocs) {
-      const metaBuf = Buffer.from(JSON.stringify(toRemarkableMetadata(d)), "utf8");
-      const metaHash = addBlob(metaBuf, "application/json");
-      const docLines: string[] = [
-        "3",
-        `${metaHash}:0:${d.id}.metadata:0:${metaBuf.length}`,
-      ];
-      let subCount = 1;
-      let totalSize = metaBuf.length;
+  // Signed-URL blob storage endpoints (no Bearer header — authenticated via HMAC query params)
+  app.get("/blobstorage", (req, res) => {
+    const uid = String(req.query.uid || "");
+    const rawBlobId = String(req.query.blobid || "");
+    const exp = String(req.query.exp || "");
+    const signature = String(req.query.signature || "");
+    const scope = String(req.query.scope || "");
 
-      if (!d.isFolder) {
-        const contentObj = {
-          fileType: d.type === "epub" ? "epub" : d.type === "notebook" ? "notebook" : "pdf",
-          tags: normalizeTags(d.tags),
-        };
-        const contentBuf = Buffer.from(JSON.stringify(contentObj), "utf8");
-        const contentHash = addBlob(contentBuf, "application/json");
-        docLines.push(`${contentHash}:0:${d.id}.content:0:${contentBuf.length}`);
-        subCount += 1;
-        totalSize += contentBuf.length;
-
-        const payload =
-          d.content ||
-          createSamplePdf(d.name, [`Document ID: ${d.id}`, `Type: ${d.type || "pdf"}`]);
-        const ext = d.type === "epub" ? "epub" : d.type === "notebook" ? "zip" : "pdf";
-        const payloadHash = addBlob(payload, ext === "pdf" ? "application/pdf" : "application/octet-stream");
-        docLines.push(`${payloadHash}:0:${d.id}.${ext}:0:${payload.length}`);
-        subCount += 1;
-        totalSize += payload.length;
-      }
-
-      const docIndexBuf = Buffer.from(`${docLines.join("\n")}\n`, "utf8");
-      const docIndexHash = addBlob(docIndexBuf, "text/plain");
-      rootLines.push(`${docIndexHash}:80000000:${d.id}:${subCount}:${totalSize}`);
+    const blobId = sanitizeBlobId(rawBlobId);
+    if (!blobId) {
+      res.sendStatus(400);
+      return;
+    }
+    if (
+      scope !== "read" ||
+      !verifyBlobUrlParams(JWT_SECRET, uid, blobId, exp, signature, scope) ||
+      !users.has(uid)
+    ) {
+      res.sendStatus(403);
+      return;
     }
 
-    const rootIndexBuf = Buffer.from(`${rootLines.join("\n")}\n`, "utf8");
-    const rootHash = addBlob(rootIndexBuf, "text/plain");
-    return { rootHash, blobs };
-  }
+    const loaded = sync15.loadBlob(uid, blobId);
+    if (!loaded) {
+      res.sendStatus(404);
+      return;
+    }
 
-  const syncUploadedBlobs = new Map<string, Map<string, Buffer>>();
-  const syncRootOverrides = new Map<string, { hash: string; generation: number }>();
+    res.setHeader("x-goog-hash", `crc32c=${loaded.crc32c}`);
+    if (blobId === "root") {
+      res.setHeader("x-goog-generation", String(loaded.generation));
+    }
+    res.setHeader("Content-Length", String(loaded.size));
+    res.type("application/octet-stream").send(loaded.data);
+  });
 
-  function getUserSyncState(uid: string) {
-    const snap = buildUserSync15Snapshot(uid);
-    const override = syncRootOverrides.get(uid);
-    return {
-      hash: override?.hash || snap.rootHash,
-      generation: override?.generation || 1,
-      snap,
-      uploaded: syncUploadedBlobs.get(uid),
-    };
-  }
+  app.put("/blobstorage", rawBlobBodyParser, (req, res) => {
+    const uid = String(req.query.uid || "");
+    const rawBlobId = String(req.query.blobid || "");
+    const exp = String(req.query.exp || "");
+    const signature = String(req.query.signature || "");
+    const scope = String(req.query.scope || "");
+
+    const blobId = sanitizeBlobId(rawBlobId);
+    if (!blobId) {
+      res.sendStatus(400);
+      return;
+    }
+    if (
+      scope !== "write" ||
+      !verifyBlobUrlParams(JWT_SECRET, uid, blobId, exp, signature, scope) ||
+      !users.has(uid)
+    ) {
+      res.sendStatus(403);
+      return;
+    }
+
+    const data = Buffer.isBuffer(req.body)
+      ? req.body
+      : Buffer.from(typeof req.body === "string" ? req.body : "", "utf8");
+    const genHeader = String(req.get("x-goog-if-generation-match") || "").trim();
+    const expectedGen = genHeader ? Number.parseInt(genHeader, 10) || 0 : 0;
+
+    const stored = sync15.storeBlob(uid, blobId, data, expectedGen);
+    if (!stored.ok) {
+      if (stored.conflict) {
+        res.sendStatus(412);
+        return;
+      }
+      res.status(400).json({ error: stored.error });
+      return;
+    }
+
+    if (blobId === "root" && stored.hash) {
+      reconcileCommittedRoot(uid, stored.hash);
+    }
+
+    res.setHeader("x-goog-generation", String(stored.generation));
+    res.status(200).json({});
+  });
 
   app.get(["/sync/v2/root", "/sync/v3/root"], authMiddleware, (req: AuthedRequest, res) => {
     const uid = req.currentUser!.id;
-    const state = getUserSyncState(uid);
+    const root = sync15.getRoot(uid);
+    if (!root) {
+      res.status(404).json({ message: "root not found" });
+      return;
+    }
     res.json({
-      hash: state.hash,
-      generation: state.generation,
+      generation: root.generation,
+      hash: root.hash,
     });
   });
 
   app.get("/sync/v4/root", authMiddleware, (req: AuthedRequest, res) => {
     const uid = req.currentUser!.id;
-    const state = getUserSyncState(uid);
-    const bodyBuf = Buffer.from(
-      JSON.stringify({
-        generation: state.generation,
-        hash: state.hash,
-        schemaVersion: 3,
-      }),
-      "utf8"
-    );
+    const root = sync15.getRoot(uid);
+    const payload: { generation: number; hash?: string; schemaVersion: number } = root
+      ? {
+          generation: root.generation,
+          hash: root.hash,
+          schemaVersion: SYNC_SCHEMA_VERSION,
+        }
+      : {
+          generation: 0,
+          schemaVersion: SYNC_SCHEMA_VERSION,
+        };
+    const bodyBuf = Buffer.from(JSON.stringify(payload), "utf8");
     res.setHeader("x-goog-hash", `crc32c=${computeCrc32cBase64(bodyBuf)}`);
     res.type("application/json").send(bodyBuf);
   });
 
-  app.put("/sync/v3/root", authMiddleware, (req: AuthedRequest, res) => {
-    const uid = req.currentUser!.id;
-    const hash = String(req.body?.hash || "").trim();
-    const incomingGen = Number(req.body?.generation ?? 0);
-    if (!hash || !/^[a-fA-F0-9]{16,128}$/.test(hash)) {
-      res.status(400).json({ error: "Invalid root hash" });
-      return;
+  app.put(
+    ["/sync/v3/root", "/sync/v4/root"],
+    authMiddleware,
+    (req: AuthedRequest, res) => {
+      const uid = req.currentUser!.id;
+      const hash = String(req.body?.hash || "").trim().toLowerCase();
+      const rawGen = req.body?.generation;
+      const incomingGen =
+        typeof rawGen === "number" && Number.isFinite(rawGen)
+          ? rawGen
+          : Number.parseInt(String(rawGen ?? "0"), 10) || 0;
+
+      if (!hash || !/^[a-f0-9]{64}$/.test(hash)) {
+        res.status(400).json({ error: "Invalid root hash" });
+        return;
+      }
+
+      const stored = sync15.storeBlob(uid, "root", Buffer.from(hash, "utf8"), incomingGen);
+      if (!stored.ok) {
+        if (stored.conflict) {
+          console.log(
+            `[sync15] root generation conflict user=${uid} expected=${stored.generation} got=${incomingGen}`
+          );
+          res.sendStatus(412);
+          return;
+        }
+        res.status(400).json({ error: stored.error });
+        return;
+      }
+
+      reconcileCommittedRoot(uid, hash);
+      console.log(
+        `[sync15] root committed user=${uid} gen=${stored.generation} hash=${hash.slice(0, 12)}`
+      );
+      res.json({ generation: stored.generation, hash });
     }
-    const current = syncRootOverrides.get(uid)?.generation ?? 1;
-    if (incomingGen > 0 && incomingGen !== current) {
-      res.sendStatus(412);
-      return;
-    }
-    const nextGeneration = current + 1;
-    syncRootOverrides.set(uid, { hash, generation: nextGeneration });
-    res.json({ generation: nextGeneration, hash });
-  });
+  );
 
   app.post("/sync/v3/check-files", authMiddleware, (req: AuthedRequest, res) => {
     const uid = req.currentUser!.id;
     const files: unknown[] = Array.isArray(req.body?.files) ? req.body.files : [];
-    const state = getUserSyncState(uid);
     const missingFiles: string[] = [];
     for (const raw of files) {
       const id = String(raw || "").trim();
       if (!id) continue;
-      if (!state.uploaded?.has(id) && !state.snap.blobs.has(id)) {
+      if (!sync15.hasBlob(uid, id)) {
         missingFiles.push(id);
       }
     }
@@ -4313,17 +4478,17 @@ export function createApp(options: ServerOptions = {}) {
     ["/sync/v2/signed-urls/downloads", "/api/v1/signed-urls/downloads"],
     authMiddleware,
     (req: AuthedRequest, res) => {
-      const relativePath = String(req.body?.relative_path || "").trim();
-      if (!relativePath || relativePath.includes("..") || relativePath.includes("/")) {
+      const uid = req.currentUser!.id;
+      const relativePath = sanitizeBlobId(String(req.body?.relative_path || ""));
+      if (!relativePath) {
         res.status(400).json({ error: "Invalid relative_path" });
         return;
       }
-      const { storageUrl } = resolveCloudHost(req);
-      const expires = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+      const { url, expires } = buildSignedBlobUrl(req, uid, relativePath, "read");
       res.json({
         method: "GET",
         relative_path: relativePath,
-        url: `${storageUrl}/sync/v3/files/${encodeURIComponent(relativePath)}`,
+        url,
         expires,
       });
     }
@@ -4333,19 +4498,19 @@ export function createApp(options: ServerOptions = {}) {
     ["/sync/v2/signed-urls/uploads", "/api/v1/signed-urls/uploads"],
     authMiddleware,
     (req: AuthedRequest, res) => {
-      const relativePath = String(req.body?.relative_path || "").trim();
-      if (!relativePath || relativePath.includes("..") || relativePath.includes("/")) {
+      const uid = req.currentUser!.id;
+      const relativePath = sanitizeBlobId(String(req.body?.relative_path || ""));
+      if (!relativePath) {
         res.status(400).json({ error: "Invalid relative_path" });
         return;
       }
-      const { storageUrl } = resolveCloudHost(req);
-      const expires = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+      const { url, expires } = buildSignedBlobUrl(req, uid, relativePath, "write");
       res.json({
         method: "PUT",
         relative_path: relativePath,
-        url: `${storageUrl}/sync/v3/files/${encodeURIComponent(relativePath)}`,
+        url,
         expires,
-        max_request_size: 7000000000,
+        maxuploadsize_bytes: 7000000000,
       });
     }
   );
@@ -4355,15 +4520,25 @@ export function createApp(options: ServerOptions = {}) {
     authMiddleware,
     (req: AuthedRequest, res) => {
       const uid = req.currentUser!.id;
-      const state = getUserSyncState(uid);
+      const root = sync15.getRoot(uid);
       res.json({
         id: crypto.randomUUID(),
-        generation: Number(req.body?.generation ?? state.generation),
+        generation: Number(req.body?.generation ?? root?.generation ?? 0),
       });
     }
   );
 
-  app.post("/sync/reports/v1", authMiddleware, (_req, res) => {
+  app.post("/sync/reports/v1", authMiddleware, (req: AuthedRequest, res) => {
+    const uid = req.currentUser!.id;
+    const summary =
+      typeof req.body === "string"
+        ? req.body.slice(0, 300)
+        : req.body && typeof req.body === "object"
+          ? JSON.stringify(req.body).slice(0, 300)
+          : "";
+    if (summary) {
+      console.log(`[sync15] tablet sync report user=${uid}: ${summary}`);
+    }
     res.sendStatus(200);
   });
 
@@ -4380,63 +4555,53 @@ export function createApp(options: ServerOptions = {}) {
     authMiddleware,
     (req: AuthedRequest, res) => {
       const uid = req.currentUser!.id;
-      const hash = String(req.params.hash || "").trim();
-      const state = getUserSyncState(uid);
-
-      if (hash === "root") {
-        const uploadedRoot = state.uploaded?.get(state.hash);
-        if (uploadedRoot) {
-          res.setHeader("x-goog-hash", `crc32c=${computeCrc32cBase64(uploadedRoot)}`);
-          res.type("application/octet-stream").send(uploadedRoot);
-          return;
-        }
-        const rootBlob = state.snap.blobs.get(state.hash);
-        if (!rootBlob) {
-          res.sendStatus(404);
-          return;
-        }
-        res.setHeader("x-goog-hash", `crc32c=${computeCrc32cBase64(rootBlob.data)}`);
-        res.type(rootBlob.contentType).send(rootBlob.data);
+      const blobId = sanitizeBlobId(String(req.params.hash || ""));
+      if (!blobId) {
+        res.sendStatus(400);
         return;
       }
-
-      const uploadedHit = state.uploaded?.get(hash);
-      if (uploadedHit) {
-        res.setHeader("x-goog-hash", `crc32c=${computeCrc32cBase64(uploadedHit)}`);
-        res.type("application/octet-stream").send(uploadedHit);
-        return;
-      }
-
-      const hit = state.snap.blobs.get(hash);
-      if (!hit) {
+      const loaded = sync15.loadBlob(uid, blobId);
+      if (!loaded) {
         res.sendStatus(404);
         return;
       }
-      res.setHeader("x-goog-hash", `crc32c=${computeCrc32cBase64(hit.data)}`);
-      res.type(hit.contentType).send(hit.data);
+      res.setHeader("x-goog-hash", `crc32c=${loaded.crc32c}`);
+      if (blobId === "root") {
+        res.setHeader("x-goog-generation", String(loaded.generation));
+      }
+      res.setHeader("Content-Length", String(loaded.size));
+      res.type("application/octet-stream").send(loaded.data);
     }
   );
 
   app.put(
     ["/sync/v2/files/:hash", "/sync/v3/files/:hash", "/sync/v4/files/:hash"],
     authMiddleware,
-    express.raw({ type: "*/*", limit: "100mb" }),
+    rawBlobBodyParser,
     (req: AuthedRequest, res) => {
       const uid = req.currentUser!.id;
-      const hash = String(req.params.hash || "").trim();
-      if (!hash || !/^[a-zA-Z0-9._-]{1,128}$/.test(hash)) {
+      const blobId = sanitizeBlobId(String(req.params.hash || ""));
+      if (!blobId) {
         res.status(400).json({ error: "Invalid blob hash" });
         return;
       }
       const data = Buffer.isBuffer(req.body)
         ? req.body
         : Buffer.from(typeof req.body === "string" ? req.body : "", "utf8");
-      let userBlobs = syncUploadedBlobs.get(uid);
-      if (!userBlobs) {
-        userBlobs = new Map<string, Buffer>();
-        syncUploadedBlobs.set(uid, userBlobs);
+      const genHeader = String(req.get("x-goog-if-generation-match") || "").trim();
+      const expectedGen = genHeader ? Number.parseInt(genHeader, 10) || 0 : 0;
+      const stored = sync15.storeBlob(uid, blobId, data, expectedGen);
+      if (!stored.ok) {
+        if (stored.conflict) {
+          res.sendStatus(412);
+          return;
+        }
+        res.status(400).json({ error: stored.error });
+        return;
       }
-      userBlobs.set(hash, data);
+      if (blobId === "root" && stored.hash) {
+        reconcileCommittedRoot(uid, stored.hash);
+      }
       res.sendStatus(200);
     }
   );
