@@ -39,6 +39,7 @@ import type {
   CaptureOptions,
   ExtensionSettings,
   PaperFormat,
+  PdfExtractionStrategy,
   PushJobStatus,
 } from "./types";
 import styles from "./Extension.module.scss";
@@ -46,7 +47,8 @@ import styles from "./Extension.module.scss";
 export type WorkbenchScenario =
   | "article"
   | "direct-pdf"
-  | "pdf-fallback"
+  | "pdf-cdp-cache"
+  | "pdf-expired"
   | "infinite-scroll";
 
 export interface PopupViewProps {
@@ -86,9 +88,15 @@ function authModeLabel(mode: ExtensionSettings["authMode"]): string {
   }
 }
 
-function captureModeLabel(mode?: CaptureMode): string {
+function captureModeLabel(
+  mode?: CaptureMode,
+  strategy?: PdfExtractionStrategy
+): string {
   switch (mode) {
     case "direct-pdf":
+      if (strategy === "in-tab-fetch") return "Direct PDF (in-tab)";
+      if (strategy === "cdp-resource") return "Direct PDF (CDP cache)";
+      if (strategy === "cdp-network") return "Direct PDF (CDP network)";
       return "Direct PDF";
     case "cdp-fallback":
       return "Full-page fallback";
@@ -113,8 +121,9 @@ function bytesToBase64(bytes: Uint8Array): string {
 
 /**
  * Builds deterministic workbench adapters so `/extension` exercises the full
- * capture pipeline (direct PDF fetch, CDP fallback, format scaling, infinite-scroll
- * detection & cap) while still uploading the resulting PDF to the live server.
+ * capture pipeline (in-tab & background PDF fetch, single-use signed ScienceDirect
+ * CDP resource cache, expired PDF error without black-box fallback, format scaling,
+ * and infinite-scroll detection & cap) while uploading the resulting PDF live.
  */
 function createWorkbenchExecutionHarness(
   scenario: WorkbenchScenario,
@@ -135,15 +144,34 @@ function createWorkbenchExecutionHarness(
   const pageUrl =
     scenario === "direct-pdf"
       ? "https://arxiv.org/pdf/2401.12345.pdf?token=signed-demo"
-      : scenario === "pdf-fallback"
-        ? "https://docs.example.com/private/architecture-spec.pdf?sig=restricted"
-        : scenario === "infinite-scroll"
-          ? "https://news.example.com/feed/live-stream"
-          : sourceUrl || "https://engineering.example.com/articles/full-width-guide";
+      : scenario === "pdf-cdp-cache"
+        ? "https://pdf.sciencedirectassets.com/271001/main.pdf?X-Amz-Security-Token=single-use-cached"
+        : scenario === "pdf-expired"
+          ? "https://pdf.sciencedirectassets.com/271001/main.pdf?X-Amz-Security-Token=expired"
+          : scenario === "infinite-scroll"
+            ? "https://news.example.com/feed/live-stream"
+            : sourceUrl || "https://engineering.example.com/articles/full-width-guide";
 
   const debuggerAdapter: DebuggerAdapter = {
     attach: async () => {},
     sendCommand: async (_target, method) => {
+      if (scenario === "pdf-cdp-cache") {
+        if (method === "Page.getResourceTree") {
+          return {
+            frameTree: {
+              frame: {
+                id: "frame-main",
+                url: pageUrl,
+                mimeType: "application/pdf",
+              },
+              resources: [],
+            },
+          };
+        }
+        if (method === "Page.getResourceContent") {
+          return { content: sampleB64, base64Encoded: true };
+        }
+      }
       if (method === "Page.printToPDF") {
         return { data: sampleB64 };
       }
@@ -154,9 +182,31 @@ function createWorkbenchExecutionHarness(
 
   const scriptAdapter: ScriptAdapter = {
     inspectPdfHint: async () =>
-      scenario === "direct-pdf" || scenario === "pdf-fallback"
-        ? { contentType: "application/pdf", embeddedPdfUrl: pageUrl }
-        : { contentType: "text/html", embeddedPdfUrl: "" },
+      scenario === "direct-pdf" ||
+      scenario === "pdf-cdp-cache" ||
+      scenario === "pdf-expired"
+        ? {
+            contentType: "application/pdf",
+            embeddedPdfUrl: "",
+            isPdfViewer: true,
+          }
+        : { contentType: "text/html", embeddedPdfUrl: "", isPdfViewer: false },
+    fetchPdfInTab: async () => {
+      if (scenario === "direct-pdf") {
+        return {
+          ok: true,
+          pdfBytes: sampleBytes,
+          httpStatus: 200,
+          contentType: "application/pdf",
+        };
+      }
+      return {
+        ok: false,
+        httpStatus: 200,
+        contentType: "text/html; charset=utf-8",
+        reason: "In-tab fetch returned text/html; charset=utf-8 instead of PDF bytes",
+      };
+    },
     prepareAndProbePage: async (_tabId, args) => {
       if (scenario === "infinite-scroll") {
         const samples = args.maxPages
@@ -197,10 +247,10 @@ function createWorkbenchExecutionHarness(
         headers: { "Content-Type": "application/pdf" },
       });
     }
-    if (scenario === "pdf-fallback" && url === pageUrl) {
-      return new Response("Forbidden", {
-        status: 403,
-        headers: { "Content-Type": "text/plain" },
+    if ((scenario === "pdf-cdp-cache" || scenario === "pdf-expired") && url === pageUrl) {
+      return new Response("<html><body>Single-use signed PDF token expired</body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
       });
     }
     return fetch(input, init);
@@ -777,8 +827,8 @@ export default function PopupView({
       {status.phase !== "infinite-scroll-warning" && (
         <div
           className={`${styles.statusPanel} ${statusToneClass}`}
-          role="status"
-          aria-live="polite"
+          role={status.phase === "error" ? "alert" : "status"}
+          aria-live={status.phase === "error" ? "assertive" : "polite"}
         >
           <div className={styles.statusHeading}>
             <span className={styles.statusLabel}>
@@ -811,7 +861,7 @@ export default function PopupView({
                 {status.phase === "capturing" && "Capturing full document"}
                 {status.phase === "uploading" && "Uploading to server"}
                 {status.phase === "uploaded" && "Upload complete"}
-                {status.phase === "error" && "Upload failed"}
+                {status.phase === "error" && "Capture / upload failed"}
               </span>
             </span>
 
@@ -828,7 +878,7 @@ export default function PopupView({
 
           {status.phase === "idle" && !status.message && (
             <p className={styles.actionHint}>
-              Fetches direct PDFs natively when available, or captures the entire scrollable page scaled &amp; centered to {formatSpec.shortLabel}.
+              Extracts original PDF binaries directly on PDF tabs (including signed links), or captures full scrollable HTML pages scaled &amp; centered to {formatSpec.shortLabel}.
             </p>
           )}
 
@@ -867,7 +917,7 @@ export default function PopupView({
               <div className={styles.metricItem}>
                 <span className={styles.metricKey}>Capture mode</span>
                 <span className={styles.metricVal}>
-                  {captureModeLabel(status.captureMode)}
+                  {captureModeLabel(status.captureMode, status.extractionStrategy)}
                 </span>
               </div>
               <div className={styles.metricItem}>
@@ -918,6 +968,16 @@ export default function PopupView({
               </Link>
             </div>
           )}
+
+          {status.phase === "error" &&
+            status.actionHint?.includes("Documents") &&
+            !isChromeExtensionStorage() && (
+              <div className="pt-1">
+                <Link to="/documents" className={styles.inlineLink}>
+                  Open Documents to upload saved PDF
+                </Link>
+              </div>
+            )}
         </div>
       )}
     </section>

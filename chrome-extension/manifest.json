@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "rmfakecloud PDF Pusher",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Export full multi-page webpages (fitted to Paper Pro, A4, or US Letter) or retrieve direct PDFs natively with infinite-scroll controls, then upload straight to rmfakecloud.",
   "permissions": [
     "activeTab",

@@ -202,9 +202,19 @@ export function isValidPdfBytes(bytes: Uint8Array): boolean {
   return false;
 }
 
+export const CHROME_PDF_VIEWER_EXTENSION_ID = "mhjfbmdgcfjbbpaeojofohoefgiehjai";
+
 export interface PdfCandidateDetection {
   isPdf: boolean;
+  isConfirmedPdfTab: boolean;
   pdfUrl: string | null;
+  source:
+    | "content-type"
+    | "pdf-viewer"
+    | "viewer-param"
+    | "url"
+    | "embedded-dom"
+    | "none";
   reason: string;
 }
 
@@ -218,28 +228,149 @@ function parseSafeHttpUrl(raw: string): URL | null {
   return null;
 }
 
+function isChromePdfViewerUrl(raw: string): boolean {
+  return String(raw || "")
+    .toLowerCase()
+    .includes(`chrome-extension://${CHROME_PDF_VIEWER_EXTENSION_ID}`);
+}
+
 /**
  * Detects whether the active tab URL or embedded viewer points to a PDF binary
- * (including signed/query PDF URLs, PDF.js / Chrome PDF viewer wrappers, and
- * embedded <embed>/<object>/<iframe> PDF documents).
+ * (including signed/query PDF URLs like ScienceDirect S3 links, Chrome's built-in
+ * PDFium viewer, PDF.js wrappers, and embedded <embed>/<object>/<iframe> elements).
+ *
+ * Sets `isConfirmedPdfTab: true` whenever the active tab itself is a PDF document
+ * or Chrome PDFium viewer shell — in those cases `Page.printToPDF` must NEVER be
+ * used as a fallback because it only renders the viewer toolbar + black box.
  */
 export function detectPdfUrlCandidate(
   pageUrl: string,
-  domHint?: { contentType?: string; embeddedPdfUrl?: string }
+  domHint?: {
+    contentType?: string;
+    embeddedPdfUrl?: string;
+    isPdfViewer?: boolean;
+  }
 ): PdfCandidateDetection {
   const trimmed = String(pageUrl || "").trim();
+  const contentTypeLower = String(domHint?.contentType || "").toLowerCase();
+  const isAppPdfContentType = contentTypeLower.includes("application/pdf");
+  const isHtmlContentType =
+    contentTypeLower.includes("text/html") ||
+    contentTypeLower.includes("application/xhtml");
 
-  if (domHint?.contentType?.toLowerCase().includes("application/pdf")) {
-    const safePage = parseSafeHttpUrl(trimmed);
-    if (safePage) {
+  // 1. Tab explicitly reports application/pdf or Chrome's built-in PDF viewer shell
+  if (isAppPdfContentType || domHint?.isPdfViewer || isChromePdfViewerUrl(trimmed)) {
+    let resolvedUrl: string | null = parseSafeHttpUrl(trimmed)?.toString() || null;
+
+    if (!resolvedUrl && trimmed) {
+      try {
+        const parsedViewer = new URL(trimmed);
+        for (const key of ["src", "file", "url", "pdf"]) {
+          const val = parsedViewer.searchParams.get(key);
+          const inner = val ? parseSafeHttpUrl(val) : null;
+          if (inner) {
+            resolvedUrl = inner.toString();
+            break;
+          }
+        }
+      } catch {
+        // ignore invalid viewer URL
+      }
+    }
+
+    if (!resolvedUrl && domHint?.embeddedPdfUrl) {
+      resolvedUrl = parseSafeHttpUrl(domHint.embeddedPdfUrl)?.toString() || null;
+    }
+
+    return {
+      isPdf: true,
+      isConfirmedPdfTab: true,
+      pdfUrl: resolvedUrl,
+      source: isAppPdfContentType ? "content-type" : "pdf-viewer",
+      reason: isAppPdfContentType
+        ? "Active document reports application/pdf content type."
+        : "Chrome PDF viewer embed detected in active tab.",
+    };
+  }
+
+  // 2. Viewer query-parameter wrappers (e.g. pdf.js viewer.html?file=https://.../doc.pdf)
+  if (trimmed) {
+    try {
+      const parsedAny = new URL(trimmed);
+      for (const key of ["file", "pdf", "src", "url", "document"]) {
+        const val = parsedAny.searchParams.get(key);
+        if (val) {
+          const inner = parseSafeHttpUrl(val);
+          if (
+            inner &&
+            (/\.pdf$/i.test(inner.pathname) ||
+              /\/pdf\//i.test(inner.pathname) ||
+              key === "file" ||
+              key === "pdf")
+          ) {
+            return {
+              isPdf: true,
+              isConfirmedPdfTab: true,
+              pdfUrl: inner.toString(),
+              source: "viewer-param",
+              reason: `PDF viewer query parameter (${key}) points to a PDF URL.`,
+            };
+          }
+        }
+      }
+    } catch {
       return {
-        isPdf: true,
-        pdfUrl: safePage.toString(),
-        reason: "Active document reports application/pdf content type.",
+        isPdf: false,
+        isConfirmedPdfTab: false,
+        pdfUrl: null,
+        source: "none",
+        reason: "",
       };
     }
   }
 
+  // 3. Direct PDF tab URL (.pdf, .pdf?, signed S3/GCS URLs, format=pdf, /pdf/<id>)
+  const parsed = parseSafeHttpUrl(trimmed);
+  if (parsed) {
+    const pathname = parsed.pathname.toLowerCase();
+    const rct = (
+      parsed.searchParams.get("response-content-type") ||
+      parsed.searchParams.get("content-type") ||
+      ""
+    ).toLowerCase();
+    const rcd = (
+      parsed.searchParams.get("response-content-disposition") || ""
+    ).toLowerCase();
+    const fmt = (
+      parsed.searchParams.get("format") ||
+      parsed.searchParams.get("type") ||
+      parsed.searchParams.get("output") ||
+      ""
+    ).toLowerCase();
+
+    const looksLikeDirectPdfUrl =
+      pathname.endsWith(".pdf") ||
+      /\.pdf[/?#]/i.test(pathname) ||
+      rct.includes("application/pdf") ||
+      rcd.includes(".pdf") ||
+      fmt === "pdf" ||
+      /\/pdf\/[^/]+$/i.test(parsed.pathname);
+
+    if (looksLikeDirectPdfUrl) {
+      return {
+        isPdf: true,
+        // Confirmed PDF tab unless DOM explicitly proved it is a normal HTML page
+        isConfirmedPdfTab: !isHtmlContentType,
+        pdfUrl: parsed.toString(),
+        source: "url",
+        reason: pathname.endsWith(".pdf")
+          ? "URL path ends with .pdf."
+          : "Signed or query-parameter PDF URL detected.",
+      };
+    }
+  }
+
+  // 4. Embedded PDF inside a normal HTML page (<embed>/<object>/<iframe>)
   if (domHint?.embeddedPdfUrl) {
     let resolvedEmbed = domHint.embeddedPdfUrl.trim();
     if (trimmed && !/^https?:\/\//i.test(resolvedEmbed)) {
@@ -253,86 +384,21 @@ export function detectPdfUrlCandidate(
     if (safeEmbed) {
       return {
         isPdf: true,
+        isConfirmedPdfTab: false,
         pdfUrl: safeEmbed.toString(),
-        reason: "Embedded PDF viewer element detected in page DOM.",
+        source: "embedded-dom",
+        reason: "Embedded PDF element detected inside HTML page.",
       };
     }
   }
 
-  if (!trimmed) {
-    return { isPdf: false, pdfUrl: null, reason: "" };
-  }
-
-  // Handle viewer URLs wrapping an encoded PDF target (e.g. pdf.js viewer.html?file=...)
-  try {
-    const parsedAny = new URL(trimmed);
-    for (const key of ["file", "pdf", "src", "url", "document"]) {
-      const val = parsedAny.searchParams.get(key);
-      if (val) {
-        const inner = parseSafeHttpUrl(val);
-        if (
-          inner &&
-          (/\.pdf$/i.test(inner.pathname) ||
-            /\/pdf\//i.test(inner.pathname) ||
-            key === "file" ||
-            key === "pdf")
-        ) {
-          return {
-            isPdf: true,
-            pdfUrl: inner.toString(),
-            reason: `PDF viewer query parameter (${key}) points to a PDF URL.`,
-          };
-        }
-      }
-    }
-  } catch {
-    return { isPdf: false, pdfUrl: null, reason: "" };
-  }
-
-  const parsed = parseSafeHttpUrl(trimmed);
-  if (!parsed) {
-    return { isPdf: false, pdfUrl: null, reason: "" };
-  }
-
-  const pathname = parsed.pathname.toLowerCase();
-  if (pathname.endsWith(".pdf")) {
-    return {
-      isPdf: true,
-      pdfUrl: parsed.toString(),
-      reason: "URL path ends with .pdf.",
-    };
-  }
-
-  // Signed / query PDF URLs (S3/GCS response-content-type, content-disposition, format=pdf, /pdf/<id>)
-  const rct = (
-    parsed.searchParams.get("response-content-type") ||
-    parsed.searchParams.get("content-type") ||
-    ""
-  ).toLowerCase();
-  const rcd = (
-    parsed.searchParams.get("response-content-disposition") || ""
-  ).toLowerCase();
-  const fmt = (
-    parsed.searchParams.get("format") ||
-    parsed.searchParams.get("type") ||
-    parsed.searchParams.get("output") ||
-    ""
-  ).toLowerCase();
-
-  if (
-    rct.includes("application/pdf") ||
-    rcd.includes(".pdf") ||
-    fmt === "pdf" ||
-    /\/pdf\/[^/]+$/i.test(parsed.pathname)
-  ) {
-    return {
-      isPdf: true,
-      pdfUrl: parsed.toString(),
-      reason: "Signed or query-parameter PDF URL detected.",
-    };
-  }
-
-  return { isPdf: false, pdfUrl: null, reason: "" };
+  return {
+    isPdf: false,
+    isConfirmedPdfTab: false,
+    pdfUrl: null,
+    source: "none",
+    reason: "",
+  };
 }
 
 export interface DirectPdfFetchResult {
@@ -340,17 +406,24 @@ export interface DirectPdfFetchResult {
   pdfBytes?: Uint8Array;
   sourceUrl: string;
   httpStatus?: number;
+  contentType?: string;
   reason?: string;
 }
 
 /**
- * Attempts to retrieve the raw PDF binary directly from a detected PDF URL so
- * vector text, equations, and figures are preserved without viewer chrome.
- * Retries without credentials if a CORS wildcard host rejects credentialed fetch.
+ * Attempts to retrieve the raw PDF binary directly from a detected PDF URL using
+ * `cache: "force-cache"` and session credentials so single-use signed URLs hit
+ * the browser's already-loaded cache when available. Retries without credentials
+ * only if a CORS wildcard host rejects credentialed fetch.
  */
 export async function tryFetchDirectPdf(
   pdfUrl: string,
-  options?: { fetchImpl?: typeof fetch; timeoutMs?: number }
+  options?: {
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+    referrer?: string;
+    cache?: RequestCache;
+  }
 ): Promise<DirectPdfFetchResult> {
   const safeUrl = parseSafeHttpUrl(pdfUrl);
   if (!safeUrl) {
@@ -364,23 +437,35 @@ export async function tryFetchDirectPdf(
   const fetchImpl = options?.fetchImpl || fetch;
   const timeoutMs = options?.timeoutMs ?? DIRECT_PDF_TIMEOUT_MS;
   const target = safeUrl.toString();
+  const safeReferrer = options?.referrer
+    ? parseSafeHttpUrl(options.referrer)?.toString()
+    : undefined;
+  const cacheMode: RequestCache = options?.cache ?? "force-cache";
 
   const attempt = async (credentials: RequestCredentials) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const res = await fetchImpl(target, {
+      const init: RequestInit = {
         method: "GET",
         credentials,
+        cache: cacheMode,
         headers: {
           Accept: "application/pdf, application/octet-stream;q=0.9, */*;q=0.1",
         },
         signal: controller.signal,
-      });
+      };
+      if (safeReferrer) {
+        init.referrer = safeReferrer;
+      }
+
+      const res = await fetchImpl(target, init);
+      const contentType = res.headers.get("content-type") || "";
       if (!res.ok) {
         return {
           ok: false as const,
           httpStatus: res.status,
+          contentType,
           reason: `Direct PDF request returned HTTP ${res.status}`,
         };
       }
@@ -389,13 +474,17 @@ export async function tryFetchDirectPdf(
         return {
           ok: false as const,
           httpStatus: res.status,
-          reason: "Direct response did not contain valid PDF bytes",
+          contentType,
+          reason: contentType
+            ? `Direct response returned ${contentType} instead of PDF bytes`
+            : "Direct response did not contain valid PDF bytes",
         };
       }
       return {
         ok: true as const,
         pdfBytes: buf,
         httpStatus: res.status,
+        contentType,
       };
     } finally {
       clearTimeout(timer);
@@ -410,21 +499,14 @@ export async function tryFetchDirectPdf(
         pdfBytes: first.pdfBytes,
         sourceUrl: target,
         httpStatus: first.httpStatus,
-      };
-    }
-    // If auth/session failed or returned an HTML login page, retry omit only on network/CORS throw
-    if (first.httpStatus === 401 || first.httpStatus === 403) {
-      return {
-        ok: false,
-        sourceUrl: target,
-        httpStatus: first.httpStatus,
-        reason: first.reason,
+        contentType: first.contentType,
       };
     }
     return {
       ok: false,
       sourceUrl: target,
       httpStatus: first.httpStatus,
+      contentType: first.contentType,
       reason: first.reason,
     };
   } catch (firstErr) {
@@ -437,12 +519,14 @@ export async function tryFetchDirectPdf(
           pdfBytes: second.pdfBytes,
           sourceUrl: target,
           httpStatus: second.httpStatus,
+          contentType: second.contentType,
         };
       }
       return {
         ok: false,
         sourceUrl: target,
         httpStatus: second.httpStatus,
+        contentType: second.contentType,
         reason: second.reason,
       };
     } catch {

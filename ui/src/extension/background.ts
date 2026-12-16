@@ -1,9 +1,11 @@
 import {
   buildCdpPrintParams,
+  CHROME_PDF_VIEWER_EXTENSION_ID,
   computeCenteredPrintLayout,
   detectPdfUrlCandidate,
   evaluateInfiniteScrollProbe,
   getPrintableFormatMetrics,
+  isValidPdfBytes,
   RmfakecloudUploadError,
   testRmfakecloudConnection,
   tryFetchDirectPdf,
@@ -27,12 +29,19 @@ import type {
   ForkUploadAdaptation,
   InfiniteScrollReport,
   PaperFormat,
+  PdfExtractionStrategy,
   PushJobStatus,
 } from "./types";
 
 interface ChromeDebuggerTarget {
   tabId: number;
 }
+
+export type DebuggerEventListener = (
+  source: ChromeDebuggerTarget,
+  method: string,
+  params?: Record<string, unknown>
+) => void;
 
 export interface DebuggerAdapter {
   attach: (target: ChromeDebuggerTarget, version: string) => Promise<void>;
@@ -42,6 +51,8 @@ export interface DebuggerAdapter {
     params?: Record<string, unknown>
   ) => Promise<Record<string, unknown>>;
   detach: (target: ChromeDebuggerTarget) => Promise<void>;
+  onEvent?: (listener: DebuggerEventListener) => void;
+  offEvent?: (listener: DebuggerEventListener) => void;
 }
 
 export interface PagePrepResult {
@@ -55,10 +66,20 @@ export interface PagePrepResult {
 export interface PagePdfDomHint {
   contentType?: string;
   embeddedPdfUrl?: string;
+  isPdfViewer?: boolean;
+}
+
+export interface InTabPdfFetchResult {
+  ok: boolean;
+  pdfBytes?: Uint8Array;
+  httpStatus?: number;
+  contentType?: string;
+  reason?: string;
 }
 
 export interface ScriptAdapter {
   inspectPdfHint?: (tabId: number) => Promise<PagePdfDomHint | null>;
+  fetchPdfInTab?: (tabId: number, pdfUrl: string) => Promise<InTabPdfFetchResult>;
   prepareAndProbePage: (
     tabId: number,
     args: {
@@ -92,10 +113,15 @@ interface ChromeBackgroundApi {
       cb: (result?: Record<string, unknown>) => void
     ) => void;
     detach: (target: ChromeDebuggerTarget, cb: () => void) => void;
+    onEvent?: {
+      addListener: (cb: DebuggerEventListener) => void;
+      removeListener: (cb: DebuggerEventListener) => void;
+    };
   };
   scripting?: {
     executeScript: <TArgs extends unknown[], TResult>(details: {
       target: { tabId: number };
+      world?: "MAIN" | "ISOLATED";
       func: (...args: TArgs) => TResult | Promise<TResult>;
       args?: TArgs;
     }) => Promise<Array<{ result?: TResult }>>;
@@ -241,6 +267,12 @@ function createChromeDebuggerAdapter(): DebuggerAdapter {
           resolve();
         });
       }),
+    onEvent: dbg.onEvent
+      ? (listener) => dbg.onEvent?.addListener(listener)
+      : undefined,
+    offEvent: dbg.onEvent
+      ? (listener) => dbg.onEvent?.removeListener(listener)
+      : undefined,
   };
 }
 
@@ -253,33 +285,196 @@ function createChromeScriptAdapter(): ScriptAdapter | undefined {
     async inspectPdfHint(tabId) {
       const res = await scripting.executeScript({
         target: { tabId },
-        func: () => {
+        func: (chromePdfExtId: string) => {
           const contentType = document.contentType || "";
           let embeddedPdfUrl = "";
+          let isPdfViewer = contentType.toLowerCase().includes("application/pdf");
+
           const embed = document.querySelector(
-            'embed[type="application/pdf"], embed[src*=".pdf" i]'
+            'embed[type="application/pdf"], embed[src*=".pdf" i], embed[name="plugin"]'
           ) as HTMLEmbedElement | null;
-          if (embed?.src) {
-            embeddedPdfUrl = embed.src;
-          } else {
+          if (embed) {
+            const rawSrc = embed.getAttribute("src") || embed.src || "";
+            if (
+              rawSrc.includes(chromePdfExtId) ||
+              embed.type === "application/pdf" ||
+              embed.getAttribute("name") === "plugin"
+            ) {
+              const rect = embed.getBoundingClientRect();
+              if (
+                document.body &&
+                document.body.children.length <= 2 &&
+                rect.width >= window.innerWidth * 0.7 &&
+                rect.height >= window.innerHeight * 0.7
+              ) {
+                isPdfViewer = true;
+              }
+            }
+            if (rawSrc && /^https?:\/\//i.test(rawSrc)) {
+              embeddedPdfUrl = rawSrc;
+            }
+          }
+
+          if (!embeddedPdfUrl) {
             const obj = document.querySelector(
               'object[type="application/pdf"], object[data*=".pdf" i]'
             ) as HTMLObjectElement | null;
-            if (obj?.data) {
+            if (obj?.data && /^https?:\/\//i.test(obj.data)) {
               embeddedPdfUrl = obj.data;
             } else {
               const iframe = document.querySelector(
-                'iframe[src*=".pdf" i]'
+                'iframe[src*=".pdf" i], iframe[src*="' + chromePdfExtId + '"]'
               ) as HTMLIFrameElement | null;
               if (iframe?.src) {
-                embeddedPdfUrl = iframe.src;
+                if (iframe.src.includes(chromePdfExtId)) {
+                  isPdfViewer = true;
+                } else if (/^https?:\/\//i.test(iframe.src)) {
+                  embeddedPdfUrl = iframe.src;
+                }
               }
             }
           }
-          return { contentType, embeddedPdfUrl };
+
+          return { contentType, embeddedPdfUrl, isPdfViewer };
         },
+        args: [CHROME_PDF_VIEWER_EXTENSION_ID],
       });
       return res?.[0]?.result ?? null;
+    },
+
+    async fetchPdfInTab(tabId, pdfUrl) {
+      const runInWorld = async (world?: "MAIN" | "ISOLATED") => {
+        const res = await scripting.executeScript({
+          target: { tabId },
+          ...(world ? { world } : {}),
+          func: async (targetUrl: string) => {
+            const candidate =
+              targetUrl ||
+              (
+                document.querySelector(
+                  'embed[type="application/pdf"][src^="http"], iframe[src*=".pdf" i]'
+                ) as (HTMLEmbedElement | HTMLIFrameElement) | null
+              )?.src ||
+              window.location.href;
+
+            const tryFetch = async (cacheMode: RequestCache) => {
+              const resp = await fetch(candidate, {
+                method: "GET",
+                credentials: "include",
+                cache: cacheMode,
+                headers: { Accept: "application/pdf, application/octet-stream;q=0.9, */*;q=0.1" },
+              });
+              const contentType = resp.headers.get("content-type") || "";
+              if (!resp.ok) {
+                return {
+                  ok: false as const,
+                  httpStatus: resp.status,
+                  contentType,
+                  reason: `In-tab fetch returned HTTP ${resp.status}`,
+                };
+              }
+              const bytes = new Uint8Array(await resp.arrayBuffer());
+              let hasPdfHeader = false;
+              const limit = Math.min(bytes.byteLength - 4, 1024);
+              for (let i = 0; i <= limit; i += 1) {
+                if (
+                  bytes[i] === 0x25 &&
+                  bytes[i + 1] === 0x50 &&
+                  bytes[i + 2] === 0x44 &&
+                  bytes[i + 3] === 0x46 &&
+                  bytes[i + 4] === 0x2d
+                ) {
+                  hasPdfHeader = true;
+                  break;
+                }
+              }
+              if (!hasPdfHeader) {
+                return {
+                  ok: false as const,
+                  httpStatus: resp.status,
+                  contentType,
+                  reason: contentType
+                    ? `In-tab fetch returned ${contentType} instead of PDF bytes`
+                    : "In-tab fetch did not return PDF bytes",
+                };
+              }
+            const chunks: string[] = [];
+              const step = 0x8000;
+              for (let i = 0; i < bytes.byteLength; i += step) {
+                const slice = bytes.subarray(i, Math.min(i + step, bytes.byteLength));
+                let s = "";
+                for (let j = 0; j < slice.length; j += 1) {
+                  s += String.fromCharCode(slice[j]);
+                }
+                chunks.push(s);
+              }
+              return {
+                ok: true as const,
+                base64: btoa(chunks.join("")),
+                httpStatus: resp.status,
+                contentType,
+              };
+            };
+
+            try {
+              const cached = await tryFetch("force-cache");
+              if (cached.ok) return cached;
+              return cached;
+            } catch (err) {
+              return {
+                ok: false as const,
+                httpStatus: undefined,
+                contentType: undefined,
+                reason:
+                  err instanceof Error
+                    ? err.message
+                    : "In-tab fetch blocked by browser policy",
+              };
+            }
+          },
+          args: [pdfUrl],
+        });
+        return (
+          res?.[0]?.result ?? {
+            ok: false as const,
+            httpStatus: undefined,
+            contentType: undefined,
+            reason: "No script result",
+          }
+        );
+      };
+
+      try {
+        let raw = await runInWorld("MAIN").catch(() => runInWorld("ISOLATED"));
+        if (!raw.ok && !raw.httpStatus) {
+          raw = await runInWorld("ISOLATED").catch(() => raw);
+        }
+        if (raw.ok && "base64" in raw && typeof raw.base64 === "string") {
+          const decoded = decodeBase64ToBytes(raw.base64);
+          if (isValidPdfBytes(decoded)) {
+            return {
+              ok: true,
+              pdfBytes: decoded,
+              httpStatus: raw.httpStatus,
+              contentType: raw.contentType,
+            };
+          }
+        }
+        return {
+          ok: false,
+          httpStatus: raw.httpStatus,
+          contentType: raw.contentType,
+          reason: raw.reason || "In-tab PDF fetch failed",
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          reason:
+            err instanceof Error
+              ? err.message
+              : "Chrome blocked script injection on this PDF tab",
+        };
+      }
     },
 
     async prepareAndProbePage(tabId, args) {
@@ -747,6 +942,7 @@ export interface CaptureTabPdfResult {
   debuggerDetached: boolean;
   paperFormat: PaperFormat;
   captureMode: CaptureMode;
+  extractionStrategy?: PdfExtractionStrategy;
   fallbackNote?: string;
   cappedAtPages?: number | null;
   estimatedPages?: number;
@@ -754,13 +950,320 @@ export interface CaptureTabPdfResult {
   pausedForInfiniteScroll?: boolean;
 }
 
+interface CdpFrameTreeNode {
+  frame?: { id?: string; url?: string; mimeType?: string };
+  resources?: Array<{ url?: string; mimeType?: string; type?: string }>;
+  childFrames?: CdpFrameTreeNode[];
+}
+
+function collectPdfResourceCandidates(
+  node: CdpFrameTreeNode | undefined,
+  preferredUrl: string
+): Array<{ frameId: string; url: string; priority: number }> {
+  const results: Array<{ frameId: string; url: string; priority: number }> = [];
+  const seen = new Set<string>();
+
+  const pushUnique = (frameId: string, url: string, priority: number) => {
+    if (!frameId || !url) return;
+    const key = `${frameId}::${url}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    results.push({ frameId, url, priority });
+  };
+
+  const walk = (n: CdpFrameTreeNode | undefined) => {
+    if (!n) return;
+    const fid = n.frame?.id || "";
+    const furl = n.frame?.url || "";
+    const fmime = (n.frame?.mimeType || "").toLowerCase();
+
+    if (fid && furl) {
+      if (fmime.includes("application/pdf")) {
+        pushUnique(fid, furl, 0);
+      } else if (preferredUrl && furl === preferredUrl) {
+        pushUnique(fid, furl, 1);
+      } else if (/\.pdf(?:$|[?#])/i.test(furl)) {
+        pushUnique(fid, furl, 2);
+      }
+    }
+
+    if (fid && Array.isArray(n.resources)) {
+      for (const r of n.resources) {
+        const rurl = r?.url || "";
+        const rmime = (r?.mimeType || "").toLowerCase();
+        if (!rurl) continue;
+        if (rmime.includes("application/pdf")) {
+          pushUnique(fid, rurl, 0);
+        } else if (preferredUrl && rurl === preferredUrl) {
+          pushUnique(fid, rurl, 1);
+        } else if (/\.pdf(?:$|[?#])/i.test(rurl)) {
+          pushUnique(fid, rurl, 2);
+        }
+      }
+    }
+
+    if (Array.isArray(n.childFrames)) {
+      for (const child of n.childFrames) walk(child);
+    }
+  };
+
+  walk(node);
+
+  // Also try main frame with preferredUrl explicitly in case Blink indexed it there
+  if (node?.frame?.id && preferredUrl) {
+    pushUnique(node.frame.id, preferredUrl, 3);
+  }
+
+  return results.sort((a, b) => a.priority - b.priority);
+}
+
 /**
- * 1. Detects direct/embedded PDF documents and retrieves original PDF bytes directly
- *    when permitted, falling back seamlessly to full-document CDP capture if blocked.
- * 2. Attaches chrome.debugger (1.3), fits horizontal width to the chosen format
- *    (Paper Pro / A4 / Letter), sweeps & settles the full document height, probes
- *    for infinite-scroll feeds, centers & scales content, prints across unlimited
- *    (or user-capped) pages, and ALWAYS cleans up & detaches in `finally`.
+ * Strategy C: Extracts raw PDF binary directly from Chrome via CDP (1.3):
+ *   C1. Page.getResourceTree + Page.getResourceContent (zero extra network requests —
+ *       reads single-use signed PDFs directly from Blink's already-loaded resource cache).
+ *   C2. Runtime.evaluate in-tab `force-cache` fetch (works even if chrome.scripting is blocked).
+ *   C3. Network.enable + Network.getResponseBody capture (when event hook is supported).
+ * Always detaches `chrome.debugger` in `finally`.
+ */
+async function extractPdfViaCdp(
+  tabId: number,
+  pdfUrl: string,
+  debuggerAdapter: DebuggerAdapter,
+  allowNetworkReload: boolean
+): Promise<{
+  ok: boolean;
+  pdfBytes?: Uint8Array;
+  strategy?: PdfExtractionStrategy;
+  reason?: string;
+}> {
+  const target: ChromeDebuggerTarget = { tabId };
+  let attached = false;
+  let activeListener: DebuggerEventListener | null = null;
+  const reasons: string[] = [];
+
+  try {
+    await debuggerAdapter.attach(target, "1.3");
+    attached = true;
+
+    try {
+      await debuggerAdapter.sendCommand(target, "Page.enable");
+    } catch {
+      // Some mocks or viewer targets may not implement Page.enable
+    }
+
+    // C1: Read directly from Blink's loaded resource cache (no second HTTP request!)
+    try {
+      const treeRes = await debuggerAdapter.sendCommand(
+        target,
+        "Page.getResourceTree"
+      );
+      const candidates = collectPdfResourceCandidates(
+        treeRes.frameTree as CdpFrameTreeNode | undefined,
+        pdfUrl
+      );
+      for (const cand of candidates.slice(0, 4)) {
+        try {
+          const contentRes = await debuggerAdapter.sendCommand(
+            target,
+            "Page.getResourceContent",
+            { frameId: cand.frameId, url: cand.url }
+          );
+          const rawContent =
+            typeof contentRes.content === "string" ? contentRes.content : "";
+          if (!rawContent) continue;
+          const bytes = contentRes.base64Encoded
+            ? decodeBase64ToBytes(rawContent)
+            : new TextEncoder().encode(rawContent);
+          if (isValidPdfBytes(bytes)) {
+            return {
+              ok: true,
+              pdfBytes: bytes,
+              strategy: "cdp-resource",
+            };
+          }
+        } catch {
+          // Try next resource candidate
+        }
+      }
+      reasons.push("CDP resource cache did not contain raw PDF bytes");
+    } catch {
+      reasons.push("Page.getResourceTree unavailable");
+    }
+
+    // C2: Evaluate in-page force-cache fetch via CDP Runtime.evaluate
+    if (pdfUrl) {
+      try {
+        const evalRes = await debuggerAdapter.sendCommand(
+          target,
+          "Runtime.evaluate",
+          {
+            expression: `(async () => {
+              try {
+                const resp = await fetch(${JSON.stringify(pdfUrl)}, {
+                  method: "GET",
+                  credentials: "include",
+                  cache: "force-cache",
+                  headers: { Accept: "application/pdf, application/octet-stream;q=0.9, */*;q=0.1" }
+                });
+                if (!resp.ok) return { ok: false, reason: "HTTP " + resp.status };
+                const bytes = new Uint8Array(await resp.arrayBuffer());
+                let valid = false;
+                const lim = Math.min(bytes.byteLength - 4, 1024);
+                for (let i = 0; i <= lim; i += 1) {
+                  if (bytes[i] === 0x25 && bytes[i+1] === 0x50 && bytes[i+2] === 0x44 && bytes[i+3] === 0x46 && bytes[i+4] === 0x2d) {
+                    valid = true; break;
+                  }
+                }
+                if (!valid) return { ok: false, reason: "Non-PDF response (" + (resp.headers.get("content-type") || "unknown") + ")" };
+                const chunks = [];
+                const step = 0x8000;
+                for (let i = 0; i < bytes.byteLength; i += step) {
+                  chunks.push(String.fromCharCode(...bytes.subarray(i, Math.min(i + step, bytes.byteLength))));
+                }
+                return { ok: true, base64: btoa(chunks.join("")) };
+              } catch (e) {
+                return { ok: false, reason: e && e.message ? e.message : "Runtime fetch failed" };
+              }
+            })()`,
+            awaitPromise: true,
+            returnByValue: true,
+          }
+        );
+        const val = (evalRes.result as { value?: Record<string, unknown> } | undefined)
+          ?.value;
+        if (val?.ok && typeof val.base64 === "string") {
+          const decoded = decodeBase64ToBytes(val.base64);
+          if (isValidPdfBytes(decoded)) {
+            return {
+              ok: true,
+              pdfBytes: decoded,
+              strategy: "cdp-resource",
+            };
+          }
+        } else if (typeof val?.reason === "string") {
+          reasons.push(`CDP Runtime fetch: ${val.reason}`);
+        }
+      } catch {
+        // Runtime.evaluate not supported or blocked
+      }
+    }
+
+    // C3: CDP Network interception (Network.enable + Page.reload + Network.getResponseBody)
+    if (allowNetworkReload && debuggerAdapter.onEvent && debuggerAdapter.offEvent) {
+      try {
+        await debuggerAdapter.sendCommand(target, "Network.enable");
+        const matchedRequestIds = new Set<string>();
+
+        const capturedBytes = await new Promise<Uint8Array | null>((resolve) => {
+          let settled = false;
+          const finish = (bytes: Uint8Array | null) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(bytes);
+          };
+
+          const timer = setTimeout(() => finish(null), 8000);
+
+          activeListener = (source, method, params) => {
+            if (source.tabId !== tabId || !params) return;
+            if (method === "Network.responseReceived") {
+              const reqId = typeof params.requestId === "string" ? params.requestId : "";
+              const response = params.response as
+                | { url?: string; mimeType?: string; status?: number }
+                | undefined;
+              const mime = String(response?.mimeType || "").toLowerCase();
+              const rUrl = String(response?.url || "");
+              const status = Number(response?.status || 0);
+              if (
+                reqId &&
+                status >= 200 &&
+                status < 300 &&
+                (mime.includes("application/pdf") ||
+                  (pdfUrl && rUrl === pdfUrl) ||
+                  /\.pdf(?:$|[?#])/i.test(rUrl))
+              ) {
+                matchedRequestIds.add(reqId);
+              }
+            } else if (method === "Network.loadingFinished") {
+              const reqId = typeof params.requestId === "string" ? params.requestId : "";
+              if (!reqId || !matchedRequestIds.has(reqId)) return;
+              debuggerAdapter
+                .sendCommand(target, "Network.getResponseBody", { requestId: reqId })
+                .then((bodyRes) => {
+                  const body = typeof bodyRes.body === "string" ? bodyRes.body : "";
+                  if (!body) return;
+                  const bytes = bodyRes.base64Encoded
+                    ? decodeBase64ToBytes(body)
+                    : new TextEncoder().encode(body);
+                  if (isValidPdfBytes(bytes)) {
+                    finish(bytes);
+                  }
+                })
+                .catch(() => {
+                  // Body may have been streamed out-of-process by PDFium
+                });
+            }
+          };
+
+          debuggerAdapter.onEvent?.(activeListener);
+          debuggerAdapter
+            .sendCommand(target, "Page.reload", { ignoreCache: false })
+            .catch(() => finish(null));
+        });
+
+        if (capturedBytes && isValidPdfBytes(capturedBytes)) {
+          return {
+            ok: true,
+            pdfBytes: capturedBytes,
+            strategy: "cdp-network",
+          };
+        }
+        reasons.push("CDP network capture did not receive a readable PDF body");
+      } catch {
+        reasons.push("CDP Network domain unavailable");
+      }
+    }
+
+    return {
+      ok: false,
+      reason: reasons.filter(Boolean).join("; ") || "CDP PDF extraction failed",
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err instanceof Error ? err.message : "CDP PDF extraction failed",
+    };
+  } finally {
+    if (activeListener && debuggerAdapter.offEvent) {
+      try {
+        debuggerAdapter.offEvent(activeListener);
+      } catch {
+        // ignore
+      }
+    }
+    if (attached) {
+      try {
+        await debuggerAdapter.detach(target);
+      } catch {
+        // best-effort detach
+      }
+    }
+  }
+}
+
+/**
+ * 1. Detects PDF tabs & embedded PDFs and runs a 3-strategy binary extraction:
+ *      Strategy A: In-tab MAIN-world fetch (`credentials: "include"`, `cache: "force-cache"`)
+ *      Strategy B: Background fetch with tab referrer & session credentials
+ *      Strategy C: CDP `Page.getResourceContent` / `Runtime.evaluate` / `Network.getResponseBody`
+ *    If the tab is a confirmed PDF viewer (`application/pdf` / Chrome PDFium shell) and all
+ *    3 strategies fail, throws an actionable `PDF_EXTRACTION_FAILED` error instead of printing
+ *    a broken black-box `<embed>` viewer screenshot!
+ * 2. For regular HTML webpages (or HTML pages with blocked third-party embedded PDFs), attaches
+ *    chrome.debugger (1.3), fits horizontal width to Paper Pro / A4 / Letter, sweeps & settles
+ *    the full document height, probes for infinite-scroll feeds, centers & scales content,
+ *    prints across unlimited (or user-capped) pages, and ALWAYS cleans up & detaches in `finally`.
  */
 export async function captureTabPdf(
   tabId: number,
@@ -785,7 +1288,7 @@ export async function captureTabPdf(
     options.captureOptions?.ignoreInfiniteScrollWarning
   );
 
-  // Step 1: Check for direct / embedded PDF first so original vector PDFs bypass viewer chrome
+  // Step 1: Detect PDF tabs & embedded PDFs and extract raw PDF binary before touching printToPDF
   let fallbackNote: string | undefined;
   let domHint: PagePdfDomHint | null = null;
   if (scriptAdapter?.inspectPdfHint) {
@@ -799,20 +1302,79 @@ export async function captureTabPdf(
     options.pageUrl || "",
     domHint || undefined
   );
-  if (pdfCandidate.isPdf && pdfCandidate.pdfUrl) {
-    const directRes = await tryFetchDirectPdf(pdfCandidate.pdfUrl, {
-      fetchImpl: options.fetchImpl,
-    });
-    if (directRes.ok && directRes.pdfBytes) {
+  if (pdfCandidate.isPdf) {
+    const failureReasons: string[] = [];
+    const targetPdfUrl = pdfCandidate.pdfUrl || "";
+
+    // Strategy A: In-tab MAIN-world fetch (shares page cookies, Referer, and HTTP cache)
+    if (scriptAdapter?.fetchPdfInTab && targetPdfUrl) {
+      const inTabRes = await scriptAdapter.fetchPdfInTab(tabId, targetPdfUrl);
+      if (inTabRes.ok && inTabRes.pdfBytes && isValidPdfBytes(inTabRes.pdfBytes)) {
+        return {
+          pdfBytes: inTabRes.pdfBytes,
+          debuggerDetached: true,
+          paperFormat,
+          captureMode: "direct-pdf",
+          extractionStrategy: "in-tab-fetch",
+        };
+      }
+      if (inTabRes.reason) failureReasons.push(inTabRes.reason);
+    }
+
+    // Strategy B: Background fetch with force-cache, tab referrer, and session credentials
+    if (targetPdfUrl) {
+      const bgRes = await tryFetchDirectPdf(targetPdfUrl, {
+        fetchImpl: options.fetchImpl,
+        referrer: options.pageUrl,
+        cache: "force-cache",
+      });
+      if (bgRes.ok && bgRes.pdfBytes && isValidPdfBytes(bgRes.pdfBytes)) {
+        return {
+          pdfBytes: bgRes.pdfBytes,
+          debuggerDetached: true,
+          paperFormat,
+          captureMode: "direct-pdf",
+          extractionStrategy: "background-fetch",
+        };
+      }
+      if (bgRes.reason) failureReasons.push(bgRes.reason);
+    }
+
+    // Strategy C: CDP Page.getResourceTree/getResourceContent, Runtime.evaluate, and Network body
+    const cdpRes = await extractPdfViaCdp(
+      tabId,
+      targetPdfUrl,
+      debuggerAdapter,
+      pdfCandidate.isConfirmedPdfTab
+    );
+    if (cdpRes.ok && cdpRes.pdfBytes && isValidPdfBytes(cdpRes.pdfBytes)) {
       return {
-        pdfBytes: directRes.pdfBytes,
+        pdfBytes: cdpRes.pdfBytes,
         debuggerDetached: true,
         paperFormat,
         captureMode: "direct-pdf",
+        extractionStrategy: cdpRes.strategy || "cdp-resource",
       };
     }
-    fallbackNote = `Direct PDF retrieval fell back to full-page Chrome capture (${
-      directRes.reason || "restricted by source host"
+    if (cdpRes.reason) failureReasons.push(cdpRes.reason);
+
+    // CRITICAL: NEVER fall back to Page.printToPDF on a confirmed Chrome PDF viewer tab!
+    // Doing so only prints Chrome's dark viewer toolbar ("1 / 16") plus a black <embed> box.
+    if (pdfCandidate.isConfirmedPdfTab) {
+      const summaryDetail = failureReasons[0]
+        ? ` (${failureReasons[0]})`
+        : "";
+      throw new RmfakecloudUploadError({
+        code: "PDF_EXTRACTION_FAILED",
+        message: `Could not read the PDF binary from this PDF viewer tab${summaryDetail}. Single-use signed PDF links (such as ScienceDirect/S3 tokens) cannot be re-fetched once expired, and printing Chrome's PDF viewer shell would produce a blank black box.`,
+        actionHint:
+          "Reload this PDF tab and click Push PDF again, or click Chrome's native Download/Save button and upload the PDF in Documents.",
+      });
+    }
+
+    // Regular HTML page containing an embedded cross-origin PDF: safe to fall back to full-page HTML capture
+    fallbackNote = `Embedded PDF retrieval fell back to full-page Chrome capture (${
+      failureReasons[0] || "restricted by source host"
     }).`;
   }
 
@@ -1065,6 +1627,7 @@ export async function runPushPipeline(
   let pdfBytes = options.pdfBytes;
   let debuggerDetached = true;
   let captureMode: CaptureMode = "cdp-full-page";
+  let extractionStrategy: PdfExtractionStrategy | undefined;
   let fallbackNote: string | undefined;
   let cappedAtPages: number | null = maxPages;
   let estimatedPages: number | undefined;
@@ -1112,6 +1675,7 @@ export async function runPushPipeline(
 
       debuggerDetached = captured.debuggerDetached;
       captureMode = captured.captureMode;
+      extractionStrategy = captured.extractionStrategy;
       fallbackNote = captured.fallbackNote;
       cappedAtPages = captured.cappedAtPages ?? null;
       estimatedPages = captured.estimatedPages;
@@ -1150,10 +1714,7 @@ export async function runPushPipeline(
       });
     }
 
-    const uploadFilename =
-      cappedAtPages && !safeFilename.toLowerCase().includes(`-first-${cappedAtPages}-pages`)
-        ? safeFilename
-        : safeFilename;
+    const uploadFilename = safeFilename;
 
     await emitStatus({
       phase: "uploading",
@@ -1165,6 +1726,7 @@ export async function runPushPipeline(
       sizeBytes: pdfBytes.byteLength,
       paperFormat,
       captureMode,
+      extractionStrategy,
       fallbackNote,
       cappedAtPages,
       estimatedPages,
@@ -1216,6 +1778,7 @@ export async function runPushPipeline(
       documentId: result.documentId,
       paperFormat,
       captureMode,
+      extractionStrategy,
       fallbackNote,
       cappedAtPages,
       estimatedPages,
@@ -1248,6 +1811,7 @@ export async function runPushPipeline(
       httpStatus: diag.httpStatus,
       paperFormat,
       captureMode,
+      extractionStrategy,
       fallbackNote,
       cappedAtPages,
       debuggerDetached: true,

@@ -265,8 +265,12 @@ function renderStatus(status) {
     const dest = currentStatus.folder ? `-> ${currentStatus.folder}` : '-> Root library';
     els.statusDetail.textContent = `${currentStatus.filename || 'document.pdf'} ${dest}`;
     const parts = [];
-    if (currentStatus.captureMode === 'direct-pdf') parts.push('Direct PDF');
-    else if (currentStatus.captureMode === 'cdp-fallback') parts.push('CDP fallback');
+    if (currentStatus.captureMode === 'direct-pdf') {
+      if (currentStatus.extractionStrategy === 'in-tab-fetch') parts.push('Direct PDF (in-tab)');
+      else if (currentStatus.extractionStrategy === 'cdp-resource') parts.push('Direct PDF (CDP cache)');
+      else if (currentStatus.extractionStrategy === 'cdp-network') parts.push('Direct PDF (CDP network)');
+      else parts.push('Direct PDF');
+    } else if (currentStatus.captureMode === 'cdp-fallback') parts.push('CDP fallback');
     else parts.push(formatPaperShort(currentStatus.paperFormat));
     if (currentStatus.sizeBytes) parts.push(formatByteSize(currentStatus.sizeBytes));
     if (currentStatus.durationMs) parts.push(`${(currentStatus.durationMs / 1000).toFixed(1)}s`);
@@ -280,7 +284,7 @@ function renderStatus(status) {
     els.statusBanner.classList.add('error');
     els.statusBanner.setAttribute('role', 'alert');
     els.statusIcon.textContent = '!';
-    els.statusTitle.textContent = 'Upload failed';
+    els.statusTitle.textContent = currentStatus.httpStatus ? 'Upload failed' : 'Capture failed';
     els.statusDetail.textContent = currentStatus.message || 'An error occurred.';
     if (currentStatus.actionHint) {
       els.statusMeta.textContent = currentStatus.actionHint;

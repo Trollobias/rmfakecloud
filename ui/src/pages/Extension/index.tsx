@@ -22,7 +22,8 @@ const BUNDLE_AUTH_OPTIONS: Array<{ id: BundleAuthMode; label: string }> = [
 const WORKBENCH_SCENARIOS: Array<{ id: WorkbenchScenario; label: string }> = [
   { id: "article", label: "Multi-page article" },
   { id: "direct-pdf", label: "Direct PDF" },
-  { id: "pdf-fallback", label: "PDF fallback (403)" },
+  { id: "pdf-cdp-cache", label: "Signed PDF (CDP)" },
+  { id: "pdf-expired", label: "Expired PDF" },
   { id: "infinite-scroll", label: "Infinite scroll" },
 ];
 
@@ -313,7 +314,7 @@ export default function ExtensionWorkbenchPage() {
           </p>
         </div>
         <div
-          className={styles.segmentedGroup}
+          className={styles.segmentedGroupFive}
           role="radiogroup"
           aria-labelledby="rmfc-workbench-scenario-label"
         >

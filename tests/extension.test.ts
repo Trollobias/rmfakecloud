@@ -533,9 +533,12 @@ test("pre-configured Chrome extension ZIP download includes manifest, PNG icons,
       const cookieDefaults = JSON.parse(cookieMatch[1]) as { authMode: string; authToken: string };
       assert.equal(cookieDefaults.authMode, "cookie");
       assert.equal(cookieDefaults.authToken, "");
-      assert.equal(manifest.version, "1.2.0");
+      assert.equal(manifest.version, "1.2.1");
       assert.match(entries.get("background.js")!.toString("utf8"), /preparePageForFullCapture/);
       assert.match(entries.get("background.js")!.toString("utf8"), /tryFetchDirectPdf/);
+      assert.match(entries.get("background.js")!.toString("utf8"), /fetchPdfInTabInPage/);
+      assert.match(entries.get("background.js")!.toString("utf8"), /extractPdfViaCdp/);
+      assert.match(entries.get("background.js")!.toString("utf8"), /PDF_EXTRACTION_FAILED/);
       assert.match(entries.get("background.js")!.toString("utf8"), /evaluateInfiniteScrollProbe/);
       assert.match(entries.get("background.js")!.toString("utf8"), /IO\.read/);
     }
@@ -693,9 +696,10 @@ test("direct PDF detection, retrieval with CORS omit retry, and seamless CDP fal
   assert.equal(directCapture.debuggerDetached, true);
   assert.equal(directCapture.pdfBytes?.byteLength, rawPdf.byteLength);
 
-  // 4. When direct PDF fetch returns 403 or HTML login page, seamlessly fall back to CDP full-page capture
+  // 4. For a regular HTML page with an embedded third-party PDF iframe that returns 403,
+  //    falling back to full-page CDP capture IS allowed (not a PDFium viewer shell).
   const fallbackTimeline: string[] = [];
-  const fallbackSample = createSamplePdfBytes("Fallback Print", "https://docs.example.com/private.pdf");
+  const fallbackSample = createSamplePdfBytes("Fallback Print", "https://portal.example.com/article");
   const fallbackDebugger: DebuggerAdapter = {
     async attach() {
       fallbackTimeline.push("attach");
@@ -711,6 +715,24 @@ test("direct PDF detection, retrieval with CORS omit retry, and seamless CDP fal
       fallbackTimeline.push("detach");
     },
   };
+  const fallbackScript: ScriptAdapter = {
+    async inspectPdfHint() {
+      return {
+        contentType: "text/html",
+        embeddedPdfUrl: "https://cdn.example.com/private.pdf?token=expired",
+        isPdfViewer: false,
+      };
+    },
+    async prepareAndProbePage() {
+      return { savedScrollX: 0, savedScrollY: 0, heightSamples: [1200], scrollWidth: 800, scrollHeight: 1200 };
+    },
+    async measureVisibleBounds() {
+      return { hasMeasuredContent: true, minLeft: 40, maxRight: 760, scrollWidth: 800 };
+    },
+    async applyCenterShift() {},
+    async waitForLayoutSettle() {},
+    async restorePage() {},
+  };
   const forbiddenFetch: typeof fetch = async () =>
     new Response("<html>Login required</html>", {
       status: 403,
@@ -718,13 +740,252 @@ test("direct PDF detection, retrieval with CORS omit retry, and seamless CDP fal
     });
 
   const fallbackCapture = await captureTabPdf(10, fallbackDebugger, {
-    pageUrl: "https://docs.example.com/private.pdf?token=expired",
+    pageUrl: "https://portal.example.com/article",
+    scriptAdapter: fallbackScript,
     fetchImpl: forbiddenFetch,
   });
   assert.equal(fallbackCapture.captureMode, "cdp-fallback");
   assert.match(fallbackCapture.fallbackNote || "", /HTTP 403/);
   assert.equal(fallbackCapture.debuggerDetached, true);
   assert.equal(fallbackTimeline[fallbackTimeline.length - 1], "detach");
+});
+
+test("PDF viewer tabs use Strategies A/B/C (in-tab, background force-cache, CDP resource/network) and NEVER fall back to black-box Page.printToPDF", async () => {
+  const scienceDirectUrl =
+    "https://pdf.sciencedirectassets.com/271605/1-s2.0-S000437022400001X/main.pdf?X-Amz-Security-Token=expired-single-use";
+  const realMultiPagePdf = createSamplePdfBytes("ScienceDirect Full Paper", scienceDirectUrl);
+  const realPdfBase64 = Buffer.from(realMultiPagePdf).toString("base64");
+
+  // 1. Confirmed PDF tab detection covers direct .pdf URL, application/pdf content-type, and Chrome PDFium extension URL
+  assert.equal(detectPdfUrlCandidate(scienceDirectUrl).isConfirmedPdfTab, true);
+  assert.equal(
+    detectPdfUrlCandidate("https://publisher.example.com/download?id=99", {
+      contentType: "application/pdf",
+      isPdfViewer: true,
+    }).isConfirmedPdfTab,
+    true
+  );
+  assert.equal(
+    detectPdfUrlCandidate(
+      "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html?src=https%3A%2F%2Fexample.com%2Fpaper.pdf"
+    ).isConfirmedPdfTab,
+    true
+  );
+
+  // 2. Strategy A — In-tab page-context force-cache fetch succeeds without attaching debugger
+  let strategyADebuggerAttached = false;
+  const neverAttachDebugger: DebuggerAdapter = {
+    async attach() {
+      strategyADebuggerAttached = true;
+    },
+    async sendCommand() {
+      return {};
+    },
+    async detach() {},
+  };
+  const strategyAScript: ScriptAdapter = {
+    async inspectPdfHint() {
+      return { contentType: "application/pdf", embeddedPdfUrl: "", isPdfViewer: true };
+    },
+    async fetchPdfInTab(_tabId, url) {
+      assert.equal(url, scienceDirectUrl);
+      return {
+        ok: true,
+        pdfBytes: realMultiPagePdf,
+        httpStatus: 200,
+        contentType: "application/pdf",
+      };
+    },
+    async prepareAndProbePage() {
+      throw new Error("Should not run HTML prep for PDF tab");
+    },
+    async measureVisibleBounds() {
+      return null;
+    },
+    async applyCenterShift() {},
+    async waitForLayoutSettle() {},
+    async restorePage() {},
+  };
+  const resA = await captureTabPdf(21, neverAttachDebugger, {
+    pageUrl: scienceDirectUrl,
+    scriptAdapter: strategyAScript,
+  });
+  assert.equal(strategyADebuggerAttached, false);
+  assert.equal(resA.captureMode, "direct-pdf");
+  assert.equal(resA.extractionStrategy, "in-tab-fetch");
+  assert.equal(resA.pdfBytes?.byteLength, realMultiPagePdf.byteLength);
+
+  // 3. Strategy C1 — ScienceDirect single-use signed URL returns 200 text/html on re-fetch,
+  //    so Strategy C extracts the already-loaded binary from Blink via Page.getResourceTree + Page.getResourceContent
+  const c1Timeline: string[] = [];
+  let c1PrintCalled = false;
+  const c1Debugger: DebuggerAdapter = {
+    async attach() {
+      c1Timeline.push("attach");
+    },
+    async sendCommand(_t, method, params) {
+      c1Timeline.push(method);
+      if (method === "Page.printToPDF") {
+        c1PrintCalled = true;
+      }
+      if (method === "Page.getResourceTree") {
+        return {
+          frameTree: {
+            frame: { id: "frame-main", url: scienceDirectUrl, mimeType: "application/pdf" },
+            resources: [{ url: scienceDirectUrl, mimeType: "application/pdf" }],
+          },
+        };
+      }
+      if (method === "Page.getResourceContent") {
+        assert.equal(params?.frameId, "frame-main");
+        assert.equal(params?.url, scienceDirectUrl);
+        return { content: realPdfBase64, base64Encoded: true };
+      }
+      return {};
+    },
+    async detach() {
+      c1Timeline.push("detach");
+    },
+  };
+  const htmlExpiredFetch: typeof fetch = async (_url, init) => {
+    assert.equal(init?.cache, "force-cache");
+    return new Response("<html><body>Single-use S3 link expired</body></html>", {
+      status: 200,
+      headers: { "Content-Type": "text/html; charset=utf-8" },
+    });
+  };
+  const resC1 = await captureTabPdf(22, c1Debugger, {
+    pageUrl: scienceDirectUrl,
+    fetchImpl: htmlExpiredFetch,
+  });
+  assert.equal(c1PrintCalled, false);
+  assert.equal(resC1.captureMode, "direct-pdf");
+  assert.equal(resC1.extractionStrategy, "cdp-resource");
+  assert.equal(resC1.debuggerDetached, true);
+  assert.equal(resC1.pdfBytes?.byteLength, realMultiPagePdf.byteLength);
+  assert.equal(c1Timeline[c1Timeline.length - 1], "detach");
+
+  // 4. Strategy C3 — CDP Network.enable + Network.getResponseBody captures PDF when resource tree has no cached body
+  const c3Timeline: string[] = [];
+  let c3Listener: ((source: { tabId: number }, method: string, params?: Record<string, unknown>) => void) | null = null;
+  let c3ListenerRemoved = false;
+  const c3Debugger: DebuggerAdapter = {
+    async attach() {
+      c3Timeline.push("attach");
+    },
+    onEvent(listener) {
+      c3Listener = listener;
+    },
+    offEvent(listener) {
+      if (c3Listener === listener) {
+        c3Listener = null;
+        c3ListenerRemoved = true;
+      }
+    },
+    async sendCommand(_t, method) {
+      c3Timeline.push(method);
+      if (method === "Page.getResourceTree") {
+        return { frameTree: { frame: { id: "frame-net", url: scienceDirectUrl }, resources: [] } };
+      }
+      if (method === "Page.getResourceContent") {
+        throw new Error("No cached resource content");
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { ok: false, status: 403 } } };
+      }
+      if (method === "Page.reload") {
+        queueMicrotask(() => {
+          c3Listener?.({ tabId: 23 }, "Network.responseReceived", {
+            requestId: "req-pdf-1",
+            response: {
+              url: scienceDirectUrl,
+              status: 200,
+              mimeType: "application/pdf",
+            },
+          });
+          c3Listener?.({ tabId: 23 }, "Network.loadingFinished", {
+            requestId: "req-pdf-1",
+          });
+        });
+        return {};
+      }
+      if (method === "Network.getResponseBody") {
+        return { body: realPdfBase64, base64Encoded: true };
+      }
+      return {};
+    },
+    async detach() {
+      c3Timeline.push("detach");
+    },
+  };
+  const resC3 = await captureTabPdf(23, c3Debugger, {
+    pageUrl: scienceDirectUrl,
+    fetchImpl: htmlExpiredFetch,
+  });
+  assert.equal(resC3.captureMode, "direct-pdf");
+  assert.equal(resC3.extractionStrategy, "cdp-network");
+  assert.equal(resC3.pdfBytes?.byteLength, realMultiPagePdf.byteLength);
+  assert.equal(c3ListenerRemoved, true);
+  assert.equal(c3Timeline[c3Timeline.length - 1], "detach");
+
+  // 5. Strategy D — When ALL strategies (A, B, C) fail on a confirmed PDF tab,
+  //    NEVER invoke Page.printToPDF; fail cleanly with actionable error and detach debugger
+  const dTimeline: string[] = [];
+  let dPrintCalled = false;
+  const dDebugger: DebuggerAdapter = {
+    async attach() {
+      dTimeline.push("attach");
+    },
+    async sendCommand(_t, method) {
+      dTimeline.push(method);
+      if (method === "Page.printToPDF") {
+        dPrintCalled = true;
+      }
+      if (method === "Page.getResourceTree") {
+        return { frameTree: { frame: { id: "frame-expired", url: scienceDirectUrl }, resources: [] } };
+      }
+      if (method === "Page.getResourceContent") {
+        throw new Error("Resource not in cache");
+      }
+      if (method === "Runtime.evaluate") {
+        return { result: { value: { ok: false, ct: "text/html; charset=utf-8" } } };
+      }
+      return {};
+    },
+    async detach() {
+      dTimeline.push("detach");
+    },
+  };
+
+  let uploadAttempted = false;
+  const settings = makeSettings({
+    baseUrl: "https://rmfakecloud.local",
+    authMode: "bearer",
+    authToken: "test-token",
+  });
+  const errorStatus = await runPushPipeline({
+    tabId: 24,
+    pageUrl: scienceDirectUrl,
+    filename: "ScienceDirect Paper",
+    folder: "/Papers",
+    settings,
+    debuggerAdapter: dDebugger,
+    fetchImpl: async (input, init) => {
+      if (String(input).includes("rmfakecloud.local")) {
+        uploadAttempted = true;
+      }
+      return htmlExpiredFetch(input, init);
+    },
+    publishStatus: async () => {},
+  });
+
+  assert.equal(dPrintCalled, false, "Page.printToPDF must NEVER be called on a confirmed PDF viewer tab");
+  assert.equal(uploadAttempted, false, "Must NOT upload a black-box screenshot when PDF extraction fails");
+  assert.equal(errorStatus.phase, "error");
+  assert.equal(errorStatus.debuggerDetached, true);
+  assert.match(errorStatus.message || "", /text\/html|original PDF binary/i);
+  assert.match(errorStatus.actionHint || "", /Download|Documents|Reload/i);
+  assert.equal(dTimeline[dTimeline.length - 1], "detach");
 });
 
 test("infinite-scroll detection pauses cleanly with guaranteed cleanup, then supports capped and unlimited exports", async () => {

@@ -6,6 +6,12 @@ export type PaperFormat = "remarkable-paper-pro" | "a4" | "letter";
 
 export type CaptureMode = "cdp-full-page" | "direct-pdf" | "cdp-fallback";
 
+export type PdfExtractionStrategy =
+  | "in-tab-fetch"
+  | "background-fetch"
+  | "cdp-resource"
+  | "cdp-network";
+
 export type InfiniteScrollPolicy = "ask" | "unlimited" | "cap";
 
 export interface CaptureOptions {
@@ -72,6 +78,7 @@ export interface PushJobStatus {
   tags?: string[];
   paperFormat?: PaperFormat;
   captureMode?: CaptureMode;
+  extractionStrategy?: PdfExtractionStrategy;
   fallbackNote?: string;
   cappedAtPages?: number | null;
   estimatedPages?: number;
@@ -103,6 +110,7 @@ export interface UploadErrorDiagnostic {
     | "ENDPOINT_NOT_FOUND"
     | "PAYLOAD_TOO_LARGE"
     | "VALIDATION_ERROR"
+    | "PDF_EXTRACTION_FAILED"
     | "SERVER_ERROR"
     | "TIMEOUT"
     | "NETWORK_ERROR"

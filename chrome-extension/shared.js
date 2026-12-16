@@ -309,6 +309,12 @@ export function isCapturableUrl(url) {
   }
   try {
     const parsed = new URL(url);
+    if (
+      parsed.protocol === 'chrome-extension:' &&
+      parsed.hostname === CHROME_PDF_VIEWER_EXTENSION_ID
+    ) {
+      return { ok: true };
+    }
     if (RESTRICTED_PROTOCOLS.includes(parsed.protocol)) {
       return {
         ok: false,
@@ -346,6 +352,8 @@ export function isValidPdfBytes(bytes) {
   return false;
 }
 
+export const CHROME_PDF_VIEWER_EXTENSION_ID = 'mhjfbmdgcfjbbpaeojofohoefgiehjai';
+
 export function detectPdfUrlCandidate(pageUrl, domHint = null) {
   const isHttpUrl = (candidate) => {
     try {
@@ -357,55 +365,153 @@ export function detectPdfUrlCandidate(pageUrl, domHint = null) {
   };
 
   const trimmed = String(pageUrl || '').trim();
+  const contentTypeIsPdf = Boolean(
+    domHint &&
+      domHint.contentType &&
+      domHint.contentType.toLowerCase().includes('application/pdf'),
+  );
+  const viewerHint = Boolean(domHint && domHint.isPdfViewer);
+
   if (trimmed) {
     try {
       const parsed = new URL(trimmed);
+
+      // Chrome's built-in PDFium viewer URL: chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/...
+      if (
+        parsed.protocol === 'chrome-extension:' &&
+        parsed.hostname === CHROME_PDF_VIEWER_EXTENSION_ID
+      ) {
+        const inner =
+          parsed.searchParams.get('src') ||
+          parsed.searchParams.get('file') ||
+          parsed.searchParams.get('url') ||
+          (domHint && domHint.embeddedPdfUrl) ||
+          '';
+        const resolved = isHttpUrl(inner) ? inner : undefined;
+        return {
+          isPdf: true,
+          isConfirmedPdfTab: true,
+          pdfUrl: resolved,
+          source: 'pdf-viewer',
+        };
+      }
+
+      // Embedded viewer URLs like /pdfjs/web/viewer.html?file=https://.../doc.pdf
       for (const param of ['file', 'src', 'url', 'pdf']) {
         const val = parsed.searchParams.get(param);
         if (val && isHttpUrl(val)) {
           const inner = new URL(val);
           if (
             /\.pdf$/i.test(inner.pathname) ||
+            /\.pdf[/?#]/i.test(inner.pathname) ||
             /pdf/i.test(parsed.pathname) ||
             /viewer/i.test(parsed.pathname)
           ) {
-            return { isPdf: true, pdfUrl: inner.toString(), source: 'viewer-param' };
+            return {
+              isPdf: true,
+              isConfirmedPdfTab: true,
+              pdfUrl: inner.toString(),
+              source: 'viewer-param',
+            };
           }
         }
       }
+
       if (isHttpUrl(trimmed)) {
         const pathname = parsed.pathname.toLowerCase();
         const search = parsed.search.toLowerCase();
-        if (
+        const looksLikePdfUrl =
           pathname.endsWith('.pdf') ||
           /\.pdf[/?#]/i.test(pathname) ||
           /(?:^|[&?])(?:format|type|ext|mime)=pdf(?:&|$)/i.test(search) ||
           /response-content-type=application%2fpdf/i.test(search) ||
-          /filename(?:%3d|=)[^&]*\.pdf/i.test(search)
-        ) {
-          return { isPdf: true, pdfUrl: trimmed, source: 'url' };
+          /response-content-disposition=[^&]*\.pdf/i.test(search) ||
+          /filename(?:%3d|=)[^&]*\.pdf/i.test(search);
+
+        if (contentTypeIsPdf) {
+          return {
+            isPdf: true,
+            isConfirmedPdfTab: true,
+            pdfUrl: trimmed,
+            source: 'content-type',
+          };
+        }
+
+        if (viewerHint) {
+          const candidateUrl =
+            domHint && domHint.embeddedPdfUrl && isHttpUrl(domHint.embeddedPdfUrl)
+              ? domHint.embeddedPdfUrl
+              : trimmed;
+          return {
+            isPdf: true,
+            isConfirmedPdfTab: true,
+            pdfUrl: candidateUrl,
+            source: 'pdf-viewer',
+          };
+        }
+
+        if (looksLikePdfUrl) {
+          return {
+            isPdf: true,
+            isConfirmedPdfTab: true,
+            pdfUrl: trimmed,
+            source: 'url',
+          };
         }
       }
     } catch {}
   }
 
+  if (contentTypeIsPdf && isHttpUrl(trimmed)) {
+    return {
+      isPdf: true,
+      isConfirmedPdfTab: true,
+      pdfUrl: trimmed,
+      source: 'content-type',
+    };
+  }
+
+  if (viewerHint) {
+    const candidateUrl =
+      domHint && domHint.embeddedPdfUrl && isHttpUrl(domHint.embeddedPdfUrl)
+        ? domHint.embeddedPdfUrl
+        : isHttpUrl(trimmed)
+          ? trimmed
+          : undefined;
+    return {
+      isPdf: true,
+      isConfirmedPdfTab: true,
+      pdfUrl: candidateUrl,
+      source: 'pdf-viewer',
+    };
+  }
+
   if (domHint && domHint.embeddedPdfUrl && isHttpUrl(domHint.embeddedPdfUrl)) {
-    return { isPdf: true, pdfUrl: domHint.embeddedPdfUrl, source: 'embedded-dom' };
+    return {
+      isPdf: true,
+      isConfirmedPdfTab: false,
+      pdfUrl: domHint.embeddedPdfUrl,
+      source: 'embedded-dom',
+    };
   }
 
-  if (
-    domHint &&
-    domHint.contentType &&
-    domHint.contentType.toLowerCase().includes('application/pdf') &&
-    isHttpUrl(trimmed)
-  ) {
-    return { isPdf: true, pdfUrl: trimmed, source: 'content-type' };
-  }
-
-  return { isPdf: false };
+  return { isPdf: false, isConfirmedPdfTab: false, source: 'none' };
 }
 
-export async function tryFetchDirectPdf(pdfUrl, timeoutMs = 20_000) {
+export async function tryFetchDirectPdf(pdfUrl, options = {}) {
+  const timeoutMs =
+    typeof options === 'number'
+      ? options
+      : typeof options.timeoutMs === 'number'
+        ? options.timeoutMs
+        : 20_000;
+  const cacheMode =
+    typeof options === 'object' && options && options.cache ? options.cache : 'force-cache';
+  const referrer =
+    typeof options === 'object' && options && typeof options.referrer === 'string'
+      ? options.referrer
+      : '';
+
   let parsed;
   try {
     parsed = new URL(pdfUrl);
@@ -416,33 +522,53 @@ export async function tryFetchDirectPdf(pdfUrl, timeoutMs = 20_000) {
     return { ok: false, reason: 'Invalid PDF URL.' };
   }
 
+  let safeReferrer = '';
+  if (referrer) {
+    try {
+      const refParsed = new URL(referrer);
+      if (refParsed.protocol === 'http:' || refParsed.protocol === 'https:') {
+        safeReferrer = refParsed.toString();
+      }
+    } catch {}
+  }
+
   const attempt = async (credentials) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const response = await fetch(parsed.toString(), {
+      const init = {
         method: 'GET',
         credentials,
-        headers: { Accept: 'application/pdf,*/*;q=0.8' },
+        cache: cacheMode,
+        headers: { Accept: 'application/pdf, application/octet-stream;q=0.9, */*;q=0.1' },
         signal: controller.signal,
-      });
+      };
+      if (safeReferrer) {
+        init.referrer = safeReferrer;
+      }
+
+      const response = await fetch(parsed.toString(), init);
+      const contentType = response.headers.get('content-type') || '';
       if (!response.ok) {
         return {
           ok: false,
           httpStatus: response.status,
+          contentType,
           reason: `Source server returned HTTP ${response.status}`,
         };
       }
       const bytes = new Uint8Array(await response.arrayBuffer());
       if (!isValidPdfBytes(bytes)) {
-        const ct = response.headers.get('content-type') || 'unknown content type';
         return {
           ok: false,
           httpStatus: response.status,
-          reason: `Response did not contain PDF binary bytes (${ct})`,
+          contentType,
+          reason: contentType
+            ? `Direct response returned ${contentType} instead of PDF bytes`
+            : 'Direct response did not contain valid PDF bytes',
         };
       }
-      return { ok: true, pdfBytes: bytes, httpStatus: response.status };
+      return { ok: true, pdfBytes: bytes, httpStatus: response.status, contentType };
     } catch (err) {
       if (err && err.name === 'AbortError') {
         return { ok: false, reason: 'Direct PDF download timed out' };

@@ -134,6 +134,22 @@
   border-radius: 6px;
 }
 
+.segmentedGroupFive {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  background-color: var(--rm-surface-alt);
+  border: 1px solid var(--rm-border-subtle);
+  border-radius: 6px;
+}
+
+@media (max-width: 767px) {
+  .segmentedGroupFive {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 .segmentBtn {
   border: 1px solid transparent;
   background-color: transparent;
