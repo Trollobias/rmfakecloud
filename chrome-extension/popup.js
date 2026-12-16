@@ -44,11 +44,20 @@ const els = {
   optMedia: document.getElementById('opt-media'),
   optPaper: document.getElementById('opt-paper'),
   optOrientation: document.getElementById('opt-orientation'),
+  optMaxPages: document.getElementById('opt-max-pages'),
   restoreCaptureBtn: document.getElementById('restore-capture-defaults'),
+  infBanner: document.getElementById('infinite-scroll-banner'),
+  infDetail: document.getElementById('inf-detail'),
+  infMetrics: document.getElementById('inf-metrics'),
+  infCapInput: document.getElementById('inf-cap-input'),
+  infCaptureCappedBtn: document.getElementById('inf-capture-capped-btn'),
+  infCaptureUnlimitedBtn: document.getElementById('inf-capture-unlimited-btn'),
+  infCancelBtn: document.getElementById('inf-cancel-btn'),
   statusBanner: document.getElementById('status-banner'),
   statusIcon: document.getElementById('status-icon'),
   statusTitle: document.getElementById('status-title'),
   statusDetail: document.getElementById('status-detail'),
+  statusNote: document.getElementById('status-note'),
   statusMeta: document.getElementById('status-meta'),
   statusActions: document.getElementById('status-actions'),
   statusSettingsBtn: document.getElementById('status-settings-btn'),
@@ -59,7 +68,6 @@ const els = {
 let currentTab = { id: 0, title: '', url: '' };
 let currentSettings = null;
 let currentStatus = { ...IDLE_PUSH_STATUS };
-let currentThemePref = 'system';
 let validationTimers = {};
 
 function scheduleValidation(key, fn) {
@@ -83,7 +91,6 @@ function setFieldError(inputEl, errorEl, message) {
 }
 
 function updateThemeUI(pref) {
-  currentThemePref = pref;
   const resolved = applyTheme(pref);
   els.themeIcon.textContent = resolved === 'dark' ? '☀' : '☾';
   els.themeToggleBtn.setAttribute(
@@ -92,14 +99,33 @@ function updateThemeUI(pref) {
   );
 }
 
-function getCaptureOptions() {
+function parsePositiveCap(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return null;
+  return Math.min(500, parsed);
+}
+
+function getCaptureOptions(overrides = {}) {
+  const maxPages =
+    overrides.maxPages !== undefined ? overrides.maxPages : parsePositiveCap(els.optMaxPages.value);
+
   return {
     declutter: Boolean(els.optDeclutter.checked),
     printBackground: Boolean(els.optBackgrounds.checked),
     mediaMode: els.optMedia.value || 'default',
-    paperFormat: els.optPaper.value || 'a4',
+    paperFormat: els.optPaper.value || 'remarkable-paper-pro',
     landscape: els.optOrientation.value === 'landscape',
+    maxPages,
+    ignoreInfiniteScrollWarning: Boolean(overrides.ignoreInfiniteScrollWarning),
   };
+}
+
+function formatPaperShort(format) {
+  if (format === 'a4') return 'A4';
+  if (format === 'letter') return 'US Letter';
+  return 'Paper Pro';
 }
 
 function updateAdvancedSummary() {
@@ -108,10 +134,17 @@ function updateAdvancedSummary() {
     opts.declutter ||
     !opts.printBackground ||
     opts.mediaMode !== 'default' ||
-    opts.paperFormat !== 'a4' ||
-    opts.landscape;
-  els.advancedSummary.textContent = customized ? '· Custom' : '· Full page · Auto-fit';
+    opts.paperFormat !== DEFAULT_CAPTURE_OPTIONS.paperFormat ||
+    opts.landscape ||
+    Boolean(opts.maxPages);
+  const limitLabel = opts.maxPages ? `Max ${opts.maxPages}p` : 'Full page';
+  els.advancedSummary.textContent = `· ${formatPaperShort(opts.paperFormat)} · ${limitLabel}`;
   els.restoreCaptureBtn.classList.toggle('hidden', !customized);
+}
+
+function updateInfCapButton() {
+  const cap = parsePositiveCap(els.infCapInput.value) || 20;
+  els.infCaptureCappedBtn.textContent = `Capture up to ${cap} pages`;
 }
 
 function getConfigError(settings) {
@@ -154,6 +187,7 @@ function updatePreflightAndButton() {
   els.optMedia.disabled = isBusy;
   els.optPaper.disabled = isBusy;
   els.optOrientation.disabled = isBusy;
+  els.optMaxPages.disabled = isBusy;
 
   els.pushBtn.disabled = !tabCheck.ok || Boolean(configErr) || isBusy;
   if (currentStatus.phase === 'capturing') {
@@ -169,6 +203,20 @@ function renderStatus(status) {
   currentStatus = status || { ...IDLE_PUSH_STATUS };
   updatePreflightAndButton();
 
+  if (currentStatus.phase === 'infinite-scroll-warning') {
+    els.statusBanner.classList.add('hidden');
+    els.infBanner.classList.remove('hidden');
+    const report = currentStatus.infiniteScroll || {};
+    els.infDetail.textContent =
+      currentStatus.message ||
+      'This page kept expanding while scrolling. Choose a page cap or capture without a limit.';
+    els.infMetrics.textContent = `Expansions: ${report.growthEvents || 0} · Estimated: ~${report.estimatedPages || '?'} pages · Debugger detached`;
+    updateInfCapButton();
+    return;
+  }
+
+  els.infBanner.classList.add('hidden');
+
   if (currentStatus.phase === 'idle') {
     els.statusBanner.classList.add('hidden');
     return;
@@ -176,18 +224,29 @@ function renderStatus(status) {
 
   els.statusBanner.classList.remove('hidden', 'info', 'success', 'error');
   els.statusMeta.classList.add('hidden');
+  els.statusNote.classList.add('hidden');
   els.statusActions.classList.add('hidden');
   els.statusSettingsBtn.classList.add('hidden');
   els.statusIcon.classList.remove('spin');
+
+  const noteLines = [];
+  if (currentStatus.fallbackNote) noteLines.push(currentStatus.fallbackNote);
+  if (typeof currentStatus.cappedAtPages === 'number' && currentStatus.cappedAtPages > 0) {
+    noteLines.push(`Capped export: stopped at ${currentStatus.cappedAtPages} pages.`);
+  }
+  if (noteLines.length > 0) {
+    els.statusNote.textContent = noteLines.join(' ');
+    els.statusNote.classList.remove('hidden');
+  }
 
   if (currentStatus.phase === 'capturing') {
     els.statusBanner.classList.add('info');
     els.statusBanner.setAttribute('role', 'status');
     els.statusIcon.textContent = '◌';
     els.statusIcon.classList.add('spin');
-    els.statusTitle.textContent = 'Capturing PDF...';
+    els.statusTitle.textContent = 'Capturing full document...';
     els.statusDetail.textContent =
-      'Rendering page via Chrome debugger (protocol 1.3). Debugger will detach automatically.';
+      'Checking for direct PDF or sweeping and scaling the full page. Debugger detaches automatically.';
   } else if (currentStatus.phase === 'uploading') {
     els.statusBanner.classList.add('info');
     els.statusBanner.setAttribute('role', 'status');
@@ -201,10 +260,14 @@ function renderStatus(status) {
     els.statusBanner.classList.add('success');
     els.statusBanner.setAttribute('role', 'status');
     els.statusIcon.textContent = '✓';
-    els.statusTitle.textContent = 'Uploaded';
+    els.statusTitle.textContent =
+      currentStatus.captureMode === 'direct-pdf' ? 'Original PDF uploaded' : 'Uploaded';
     const dest = currentStatus.folder ? `-> ${currentStatus.folder}` : '-> Root library';
     els.statusDetail.textContent = `${currentStatus.filename || 'document.pdf'} ${dest}`;
     const parts = [];
+    if (currentStatus.captureMode === 'direct-pdf') parts.push('Direct PDF');
+    else if (currentStatus.captureMode === 'cdp-fallback') parts.push('CDP fallback');
+    else parts.push(formatPaperShort(currentStatus.paperFormat));
     if (currentStatus.sizeBytes) parts.push(formatByteSize(currentStatus.sizeBytes));
     if (currentStatus.durationMs) parts.push(`${(currentStatus.durationMs / 1000).toFixed(1)}s`);
     if (currentStatus.debuggerDetached) parts.push('Debugger detached');
@@ -241,6 +304,39 @@ function openOptions() {
   chrome.runtime.openOptionsPage();
 }
 
+async function dispatchPush(captureOverrides = {}) {
+  const fErr = validateFilename(els.filenameInput.value);
+  const dErr = validateFolderPath(els.folderInput.value);
+  setFieldError(els.filenameInput, els.filenameError, fErr);
+  setFieldError(els.folderInput, els.folderError, dErr);
+  if (fErr || dErr) return;
+
+  const rawName = els.filenameInput.value.trim();
+  const ensuredName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
+  els.filenameInput.value = ensuredName;
+
+  renderStatus({
+    phase: 'capturing',
+    jobId: null,
+    tabId: currentTab.id,
+    filename: ensuredName,
+    folder: els.folderInput.value.trim(),
+    updatedAt: Date.now(),
+  });
+
+  const response = await chrome.runtime.sendMessage({
+    type: 'PUSH_PDF_REQUEST',
+    payload: {
+      tabId: currentTab.id,
+      filename: ensuredName,
+      folder: els.folderInput.value.trim(),
+      captureOptions: getCaptureOptions(captureOverrides),
+    },
+  });
+
+  if (response) renderStatus(response);
+}
+
 /* ---------------- Event Wiring ---------------- */
 
 els.themeToggleBtn.addEventListener('click', async () => {
@@ -254,6 +350,24 @@ els.openOptionsBtn.addEventListener('click', openOptions);
 els.preflightSettingsBtn.addEventListener('click', openOptions);
 els.statusSettingsBtn.addEventListener('click', openOptions);
 els.statusDismissBtn.addEventListener('click', resetStatus);
+els.infCancelBtn.addEventListener('click', resetStatus);
+
+els.infCapInput.addEventListener('input', updateInfCapButton);
+document.querySelectorAll('.preset-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    els.infCapInput.value = btn.getAttribute('data-cap') || '20';
+    updateInfCapButton();
+  });
+});
+
+els.infCaptureCappedBtn.addEventListener('click', () => {
+  const cap = parsePositiveCap(els.infCapInput.value) || 20;
+  dispatchPush({ maxPages: cap, ignoreInfiniteScrollWarning: true });
+});
+
+els.infCaptureUnlimitedBtn.addEventListener('click', () => {
+  dispatchPush({ maxPages: null, ignoreInfiniteScrollWarning: true });
+});
 
 els.filenameInput.addEventListener('input', () => {
   setFieldError(els.filenameInput, els.filenameError, null);
@@ -299,9 +413,14 @@ els.advancedToggle.addEventListener('click', () => {
   els.advancedChevron.textContent = expanded ? '▾' : '▴';
 });
 
-[els.optDeclutter, els.optBackgrounds, els.optMedia, els.optPaper, els.optOrientation].forEach(
-  (control) => control.addEventListener('change', updateAdvancedSummary),
-);
+[
+  els.optDeclutter,
+  els.optBackgrounds,
+  els.optMedia,
+  els.optPaper,
+  els.optOrientation,
+  els.optMaxPages,
+].forEach((control) => control.addEventListener('change', updateAdvancedSummary));
 
 els.restoreCaptureBtn.addEventListener('click', () => {
   els.optDeclutter.checked = DEFAULT_CAPTURE_OPTIONS.declutter;
@@ -309,41 +428,13 @@ els.restoreCaptureBtn.addEventListener('click', () => {
   els.optMedia.value = DEFAULT_CAPTURE_OPTIONS.mediaMode;
   els.optPaper.value = DEFAULT_CAPTURE_OPTIONS.paperFormat;
   els.optOrientation.value = DEFAULT_CAPTURE_OPTIONS.landscape ? 'landscape' : 'portrait';
+  els.optMaxPages.value = '';
   updateAdvancedSummary();
 });
 
 els.form.addEventListener('submit', async (e) => {
   e.preventDefault();
-  const fErr = validateFilename(els.filenameInput.value);
-  const dErr = validateFolderPath(els.folderInput.value);
-  setFieldError(els.filenameInput, els.filenameError, fErr);
-  setFieldError(els.folderInput, els.folderError, dErr);
-  if (fErr || dErr) return;
-
-  const rawName = els.filenameInput.value.trim();
-  const ensuredName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
-  els.filenameInput.value = ensuredName;
-
-  renderStatus({
-    phase: 'capturing',
-    jobId: null,
-    tabId: currentTab.id,
-    filename: ensuredName,
-    folder: els.folderInput.value.trim(),
-    updatedAt: Date.now(),
-  });
-
-  const response = await chrome.runtime.sendMessage({
-    type: 'PUSH_PDF_REQUEST',
-    payload: {
-      tabId: currentTab.id,
-      filename: ensuredName,
-      folder: els.folderInput.value.trim(),
-      captureOptions: getCaptureOptions(),
-    },
-  });
-
-  if (response) renderStatus(response);
+  await dispatchPush();
 });
 
 chrome.runtime.onMessage.addListener((msg) => {
@@ -411,6 +502,7 @@ async function init() {
   }
 
   updateAdvancedSummary();
+  updateInfCapButton();
 }
 
 init();

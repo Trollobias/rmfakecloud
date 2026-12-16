@@ -5,17 +5,23 @@ import { createApp } from "../server";
 import { readZipEntries } from "../server/zip";
 import {
   buildAuthHeaders,
+  buildCdpPrintParams,
   createSamplePdfBytes,
+  detectPdfUrlCandidate,
+  evaluateInfiniteScrollProbe,
+  getPrintableFormatMetrics,
   mapHttpErrorToDiagnostic,
   mapTransportErrorToDiagnostic,
   RmfakecloudUploadError,
   testRmfakecloudConnection,
+  tryFetchDirectPdf,
   uploadPdfToRmfakecloud,
 } from "../ui/src/extension/pipeline";
 import {
   captureTabPdf,
   runPushPipeline,
   type DebuggerAdapter,
+  type ScriptAdapter,
 } from "../ui/src/extension/background";
 import {
   coerceSettings,
@@ -527,14 +533,16 @@ test("pre-configured Chrome extension ZIP download includes manifest, PNG icons,
       const cookieDefaults = JSON.parse(cookieMatch[1]) as { authMode: string; authToken: string };
       assert.equal(cookieDefaults.authMode, "cookie");
       assert.equal(cookieDefaults.authToken, "");
-      assert.equal(manifest.version, "1.1.0");
+      assert.equal(manifest.version, "1.2.0");
       assert.match(entries.get("background.js")!.toString("utf8"), /preparePageForFullCapture/);
+      assert.match(entries.get("background.js")!.toString("utf8"), /tryFetchDirectPdf/);
+      assert.match(entries.get("background.js")!.toString("utf8"), /evaluateInfiniteScrollProbe/);
       assert.match(entries.get("background.js")!.toString("utf8"), /IO\.read/);
     }
   );
 });
 
-test("Chrome extension print layout centers shifted views, auto-scales wide sites, and enforces unlimited streamed pages", async () => {
+test("Chrome extension print layout centers shifted views, auto-scales wide sites, and enforces Paper Pro/A4/Letter + optional page cap", async () => {
   const shared = (await import("../chrome-extension/shared.js")) as {
     getPrintableDimensions: (opts?: Record<string, unknown>) => {
       paperWidth: number;
@@ -560,13 +568,21 @@ test("Chrome extension print layout centers shifted views, auto-scales wide site
   assert.equal(a4Portrait.marginLeft, a4Portrait.marginRight);
   assert.equal(a4Portrait.marginTop, a4Portrait.marginBottom);
 
+  const cappedParams = shared.buildPrintToPdfParams({
+    paperFormat: "remarkable-paper-pro",
+    maxPages: 15,
+  });
+  assert.equal(cappedParams.pageRanges, "1-15");
+  assert.equal(cappedParams.paperWidth, 7.08);
+  assert.equal(cappedParams.paperHeight, 9.45);
+
   const a4Dims = shared.getPrintableDimensions({ paperFormat: "a4", landscape: false });
   assert.equal(a4Dims.printableWidthPx, 717);
   const a4LandscapeDims = shared.getPrintableDimensions({ paperFormat: "a4", landscape: true });
   assert.equal(a4LandscapeDims.printableWidthPx, 1045);
-  const rmDims = shared.getPrintableDimensions({ paperFormat: "remarkable", landscape: false });
+  const rmDims = shared.getPrintableDimensions({ paperFormat: "remarkable-paper-pro", landscape: false });
   assert.equal(rmDims.margin, 0.3);
-  assert.equal(rmDims.printableWidthPx, 536);
+  assert.equal(rmDims.printableWidthPx, 622);
 
   // 2. Right-shifted page (e.g. hidden left sidebar leaving content at x=280..960) centers at scale 1
   const rightShifted = shared.computeCenteredPrintLayout(
@@ -615,4 +631,276 @@ test("Chrome extension print layout centers shifted views, auto-scales wide site
   ]);
   assert.deepEqual(Array.from(merged), [1, 2, 3, 4, 5, 6]);
 });
+
+test("direct PDF detection, retrieval with CORS omit retry, and seamless CDP fallback work cleanly", async () => {
+  // 1. URL & viewer & embedded DOM detection
+  assert.equal(
+    detectPdfUrlCandidate("https://storage.example.com/signed/report.pdf?X-Amz-Signature=abc").isPdf,
+    true
+  );
+  const viewerCandidate = detectPdfUrlCandidate(
+    "https://mozilla.github.io/pdf.js/web/viewer.html?file=https%3A%2F%2Farxiv.org%2Fpdf%2F2401.00001.pdf"
+  );
+  assert.equal(viewerCandidate.isPdf, true);
+  assert.equal(viewerCandidate.pdfUrl, "https://arxiv.org/pdf/2401.00001.pdf");
+
+  const embeddedCandidate = detectPdfUrlCandidate("https://portal.example.com/view/42", {
+    contentType: "text/html",
+    embeddedPdfUrl: "https://cdn.example.com/files/doc-42.pdf?sig=1",
+  });
+  assert.equal(embeddedCandidate.isPdf, true);
+  assert.equal(embeddedCandidate.pdfUrl, "https://cdn.example.com/files/doc-42.pdf?sig=1");
+
+  assert.equal(detectPdfUrlCandidate("https://news.example.com/articles/story").isPdf, false);
+
+  // 2. Direct PDF retrieval retries with credentials:'omit' when credentials:'include' fails CORS
+  const rawPdf = createSamplePdfBytes("Vector Paper", "https://arxiv.org/pdf/2401.00001.pdf");
+  const credModes: string[] = [];
+  const corsRetryFetch: typeof fetch = async (_url, init) => {
+    credModes.push(String(init?.credentials || ""));
+    if (init?.credentials === "include") {
+      throw new TypeError("Failed to fetch (wildcard CORS)");
+    }
+    return new Response(rawPdf.buffer.slice(0) as ArrayBuffer, {
+      status: 200,
+      headers: { "Content-Type": "application/pdf" },
+    });
+  };
+  const directFetchRes = await tryFetchDirectPdf("https://arxiv.org/pdf/2401.00001.pdf", {
+    fetchImpl: corsRetryFetch,
+  });
+  assert.equal(directFetchRes.ok, true);
+  assert.deepEqual(credModes, ["include", "omit"]);
+  assert.equal(directFetchRes.pdfBytes?.byteLength, rawPdf.byteLength);
+
+  // 3. Direct PDF capture bypasses debugger completely
+  let debuggerAttached = false;
+  const unusedDebugger: DebuggerAdapter = {
+    async attach() {
+      debuggerAttached = true;
+    },
+    async sendCommand() {
+      return {};
+    },
+    async detach() {},
+  };
+  const directCapture = await captureTabPdf(9, unusedDebugger, {
+    pageUrl: "https://arxiv.org/pdf/2401.00001.pdf?sig=1",
+    fetchImpl: corsRetryFetch,
+  });
+  assert.equal(debuggerAttached, false);
+  assert.equal(directCapture.captureMode, "direct-pdf");
+  assert.equal(directCapture.debuggerDetached, true);
+  assert.equal(directCapture.pdfBytes?.byteLength, rawPdf.byteLength);
+
+  // 4. When direct PDF fetch returns 403 or HTML login page, seamlessly fall back to CDP full-page capture
+  const fallbackTimeline: string[] = [];
+  const fallbackSample = createSamplePdfBytes("Fallback Print", "https://docs.example.com/private.pdf");
+  const fallbackDebugger: DebuggerAdapter = {
+    async attach() {
+      fallbackTimeline.push("attach");
+    },
+    async sendCommand(_t, method) {
+      fallbackTimeline.push(method);
+      if (method === "Page.printToPDF") {
+        return { data: Buffer.from(fallbackSample).toString("base64") };
+      }
+      return {};
+    },
+    async detach() {
+      fallbackTimeline.push("detach");
+    },
+  };
+  const forbiddenFetch: typeof fetch = async () =>
+    new Response("<html>Login required</html>", {
+      status: 403,
+      headers: { "Content-Type": "text/html" },
+    });
+
+  const fallbackCapture = await captureTabPdf(10, fallbackDebugger, {
+    pageUrl: "https://docs.example.com/private.pdf?token=expired",
+    fetchImpl: forbiddenFetch,
+  });
+  assert.equal(fallbackCapture.captureMode, "cdp-fallback");
+  assert.match(fallbackCapture.fallbackNote || "", /HTTP 403/);
+  assert.equal(fallbackCapture.debuggerDetached, true);
+  assert.equal(fallbackTimeline[fallbackTimeline.length - 1], "detach");
+});
+
+test("infinite-scroll detection pauses cleanly with guaranteed cleanup, then supports capped and unlimited exports", async () => {
+  // 1. Unit checks for Paper Pro / A4 / Letter format metrics & probe detector
+  assert.equal(getPrintableFormatMetrics("remarkable-paper-pro", false).printableWidthPx, 622);
+  assert.equal(getPrintableFormatMetrics("a4", false).printableWidthPx, 717);
+  assert.equal(getPrintableFormatMetrics("letter", false).printableWidthPx, 739);
+  assert.equal(
+    buildCdpPrintParams({ paperFormat: "remarkable-paper-pro", maxPages: 12 }).pageRanges,
+    "1-12"
+  );
+  assert.equal(
+    buildCdpPrintParams({ paperFormat: "remarkable-paper-pro", maxPages: null }).pageRanges,
+    ""
+  );
+
+  const staticProbe = evaluateInfiniteScrollProbe([3200, 3250, 3250], 850);
+  assert.equal(staticProbe.detected, false);
+  const feedProbe = evaluateInfiniteScrollProbe([2200, 4800, 7600, 11000], 850);
+  assert.equal(feedProbe.detected, true);
+  assert.ok(feedProbe.growthEvents >= 2);
+  assert.equal(feedProbe.estimatedPages, Math.ceil(11000 / 850));
+
+  // 2. End-to-end infinite-scroll pause -> capped export -> unlimited export
+  await withServer(
+    {
+      jwtSecret: "infinite-scroll-test-secret-key-32-chars!!",
+      seedEnvAdmin: { user: "admin", pass: "AdminPass!1234" },
+    },
+    async (baseUrl) => {
+      const loginRes = await fetch(`${baseUrl}/ui/api/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "admin", password: "AdminPass!1234" }),
+      });
+      const token = await loginRes.text();
+      const settings = makeSettings({
+        baseUrl,
+        authMode: "bearer",
+        authToken: token,
+        paperFormat: "remarkable-paper-pro",
+        infiniteScrollPolicy: "ask",
+      });
+
+      const samplePdf = createSamplePdfBytes("Feed Capture", "https://feed.example.com");
+      const sampleB64 = Buffer.from(samplePdf).toString("base64");
+
+      const makeHarness = () => {
+        const events: string[] = [];
+        let lastPrintParams: Record<string, unknown> | undefined;
+        const debuggerAdapter: DebuggerAdapter = {
+          async attach() {
+            events.push("attach");
+          },
+          async sendCommand(_t, method, params) {
+            events.push(method);
+            if (method === "Page.printToPDF") {
+              lastPrintParams = params;
+              return { data: sampleB64 };
+            }
+            return {};
+          },
+          async detach() {
+            events.push("detach");
+          },
+        };
+        const scriptAdapter: ScriptAdapter = {
+          async inspectPdfHint() {
+            return { contentType: "text/html", embeddedPdfUrl: "" };
+          },
+          async prepareAndProbePage() {
+            events.push("prepare");
+            return {
+              savedScrollX: 0,
+              savedScrollY: 250,
+              heightSamples: [2200, 4800, 7800, 11400],
+              scrollWidth: 1100,
+              scrollHeight: 11400,
+            };
+          },
+          async measureVisibleBounds() {
+            events.push("measure");
+            return {
+              hasMeasuredContent: true,
+              minLeft: 120,
+              maxRight: 1020,
+              scrollWidth: 1100,
+            };
+          },
+          async applyCenterShift() {
+            events.push("center");
+          },
+          async waitForLayoutSettle() {
+            events.push("settle");
+          },
+          async restorePage(_tabId, sx, sy) {
+            events.push(`restore:${sx},${sy}`);
+          },
+        };
+        return {
+          events,
+          getLastPrintParams: () => lastPrintParams,
+          debuggerAdapter,
+          scriptAdapter,
+        };
+      };
+
+      // Step A: Initial push pauses cleanly with infinite-scroll-warning, restores scroll & detaches debugger, does NOT upload
+      let uploadCalls = 0;
+      const countingFetch: typeof fetch = (input, init) => {
+        uploadCalls += 1;
+        return fetch(input, init);
+      };
+      const h1 = makeHarness();
+      const warnStatus = await runPushPipeline({
+        tabId: 11,
+        pageUrl: "https://feed.example.com/timeline",
+        filename: "Timeline Feed",
+        folder: "/Feeds",
+        settings,
+        debuggerAdapter: h1.debuggerAdapter,
+        scriptAdapter: h1.scriptAdapter,
+        fetchImpl: countingFetch,
+        publishStatus: async () => {},
+      });
+      assert.equal(warnStatus.phase, "infinite-scroll-warning");
+      assert.equal(warnStatus.debuggerDetached, true);
+      assert.equal(warnStatus.infiniteScroll?.detected, true);
+      assert.equal(uploadCalls, 0);
+      assert.ok(h1.events.includes("restore:0,250"));
+      assert.ok(h1.events.includes("Emulation.clearDeviceMetricsOverride"));
+      assert.equal(h1.events[h1.events.length - 1], "detach");
+
+      // Step B: User chooses capped export (10 pages)
+      const h2 = makeHarness();
+      const cappedStatus = await runPushPipeline({
+        tabId: 11,
+        pageUrl: "https://feed.example.com/timeline",
+        filename: "Timeline Feed",
+        folder: "/Feeds",
+        settings,
+        captureOptions: { maxPages: 10, ignoreInfiniteScrollWarning: true },
+        debuggerAdapter: h2.debuggerAdapter,
+        scriptAdapter: h2.scriptAdapter,
+        fetchImpl: countingFetch,
+        publishStatus: async () => {},
+        persistSettings: async (p) => ({ ...settings, ...p }),
+      });
+      assert.equal(cappedStatus.phase, "uploaded");
+      assert.equal(cappedStatus.cappedAtPages, 10);
+      assert.equal(cappedStatus.paperFormat, "remarkable-paper-pro");
+      assert.equal(h2.getLastPrintParams()?.pageRanges, "1-10");
+      assert.ok(h2.events.includes("restore:0,250"));
+      assert.equal(h2.events[h2.events.length - 1], "detach");
+
+      // Step C: User chooses "Capture without limit"
+      const h3 = makeHarness();
+      const unlimitedStatus = await runPushPipeline({
+        tabId: 11,
+        pageUrl: "https://feed.example.com/timeline",
+        filename: "Timeline Feed Unlimited",
+        folder: "/Feeds",
+        settings,
+        captureOptions: { maxPages: null, ignoreInfiniteScrollWarning: true },
+        debuggerAdapter: h3.debuggerAdapter,
+        scriptAdapter: h3.scriptAdapter,
+        fetchImpl: countingFetch,
+        publishStatus: async () => {},
+        persistSettings: async (p) => ({ ...settings, ...p }),
+      });
+      assert.equal(unlimitedStatus.phase, "uploaded");
+      assert.equal(unlimitedStatus.cappedAtPages, null);
+      assert.equal(h3.getLastPrintParams()?.pageRanges, "");
+      assert.equal(h3.events[h3.events.length - 1], "detach");
+    }
+  );
+});
+
 

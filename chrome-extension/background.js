@@ -10,6 +10,8 @@ import {
   clearPushStatus,
   computeCenteredPrintLayout,
   concatUint8Arrays,
+  detectPdfUrlCandidate,
+  evaluateInfiniteScrollProbe,
   getPrintableDimensions,
   isCapturableUrl,
   loadPushStatus,
@@ -17,6 +19,7 @@ import {
   normalizeFolderPath,
   savePushStatus,
   saveSettings,
+  tryFetchDirectPdf,
   uploadPdfToRmfakecloud,
   validateAuthConfig,
   validateBaseUrl,
@@ -127,7 +130,34 @@ function injectStyleTag(styleId, cssText) {
   return true;
 }
 
-async function preparePageForFullCapture(normalizeStyleId, normalizeCss, declutterStyleId, declutterCss) {
+function inspectPdfHintInPage() {
+  const contentType = document.contentType || '';
+  let embeddedPdfUrl = '';
+  const embed = document.querySelector('embed[type="application/pdf"], embed[src*=".pdf" i]');
+  if (embed && embed.src) {
+    embeddedPdfUrl = embed.src;
+  } else {
+    const obj = document.querySelector('object[type="application/pdf"], object[data*=".pdf" i]');
+    if (obj && obj.data) {
+      embeddedPdfUrl = obj.data;
+    } else {
+      const iframe = document.querySelector('iframe[src*=".pdf" i]');
+      if (iframe && iframe.src) {
+        embeddedPdfUrl = iframe.src;
+      }
+    }
+  }
+  return { contentType, embeddedPdfUrl };
+}
+
+async function preparePageForFullCapture(
+  normalizeStyleId,
+  normalizeCss,
+  declutterStyleId,
+  declutterCss,
+  printableHeightPx,
+  maxPages,
+) {
   const savedScrollX = window.scrollX || document.documentElement.scrollLeft || 0;
   const savedScrollY = window.scrollY || document.documentElement.scrollTop || 0;
 
@@ -224,18 +254,39 @@ async function preparePageForFullCapture(normalizeStyleId, normalizeCss, declutt
     } catch {}
   }
 
+  const getDocHeight = () =>
+    Math.max(
+      document.documentElement ? document.documentElement.scrollHeight : 0,
+      document.body ? document.body.scrollHeight : 0,
+    );
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const totalHeight = Math.max(
-    document.documentElement.scrollHeight || 0,
-    document.body ? document.body.scrollHeight : 0,
-  );
-  if (totalHeight > vh * 1.2) {
-    const step = Math.max(vh, Math.ceil(totalHeight / 28));
-    let stepsDone = 0;
-    for (let y = 0; y < totalHeight && stepsDone < 32; y += step) {
-      window.scrollTo({ left: 0, top: y, behavior: 'instant' });
-      stepsDone += 1;
-      await sleep(25);
+  const heightSamples = [getDocHeight()];
+  const maxTargetHeight =
+    maxPages && maxPages > 0
+      ? maxPages * Math.max(400, Number(printableHeightPx) || 850) + vh
+      : Infinity;
+
+  let y = 0;
+  let stepsDone = 0;
+  const maxSteps = 28;
+  while (stepsDone < maxSteps) {
+    const totalHeight = getDocHeight();
+    const limitY = Math.min(totalHeight, maxTargetHeight);
+    if (y >= limitY) break;
+    const step = Math.max(vh, Math.ceil(limitY / 18));
+    y = Math.min(limitY, y + step);
+    window.scrollTo({ left: 0, top: y, behavior: 'instant' });
+    stepsDone += 1;
+    await sleep(45);
+    const afterH = getDocHeight();
+    heightSamples.push(afterH);
+    if (y >= totalHeight && afterH <= totalHeight + 100) {
+      await sleep(160);
+      const settledH = getDocHeight();
+      heightSamples.push(settledH);
+      if (settledH <= afterH + 200) {
+        break;
+      }
     }
   }
   window.scrollTo({ left: 0, top: 0, behavior: 'instant' });
@@ -260,7 +311,7 @@ async function preparePageForFullCapture(normalizeStyleId, normalizeCss, declutt
   }
 
   await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-  return { savedScrollX, savedScrollY };
+  return { savedScrollX, savedScrollY, heightSamples };
 }
 
 async function waitTwoFrames() {
@@ -431,15 +482,51 @@ async function publishStatus(status) {
   }
 }
 
-async function captureActiveTabPdf(tabId, options = {}) {
+async function captureActiveTabPdf(tabId, pageUrl, options = {}) {
+  const paperFormat = options.paperFormat || 'remarkable-paper-pro';
+  const maxPages =
+    typeof options.maxPages === 'number' && Number.isFinite(options.maxPages) && options.maxPages >= 1
+      ? Math.min(500, Math.floor(options.maxPages))
+      : null;
+  const ignoreInfiniteScrollWarning = Boolean(options.ignoreInfiniteScrollWarning);
+
+  // 0. Detect direct / embedded PDF first so original vector PDFs bypass viewer chrome
+  let fallbackNote = '';
+  let domHint = null;
+  if (chrome.scripting) {
+    try {
+      const hintRes = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: inspectPdfHintInPage,
+      });
+      domHint = hintRes && hintRes[0] ? hintRes[0].result : null;
+    } catch {}
+  }
+
+  const pdfCandidate = detectPdfUrlCandidate(pageUrl, domHint);
+  if (pdfCandidate.isPdf && pdfCandidate.pdfUrl) {
+    const directRes = await tryFetchDirectPdf(pdfCandidate.pdfUrl);
+    if (directRes.ok && directRes.pdfBytes) {
+      return {
+        pdfBytes: directRes.pdfBytes,
+        debuggerDetached: true,
+        captureMode: 'direct-pdf',
+        paperFormat,
+      };
+    }
+    fallbackNote = `Direct PDF retrieval fell back to full-page Chrome capture (${
+      directRes.reason || 'restricted by source host'
+    }).`;
+  }
+
   const debuggee = { tabId };
   let attached = false;
   let mediaEmulated = false;
   let metricsOverridden = false;
   let pagePrepared = false;
-  let savedScroll = { savedScrollX: 0, savedScrollY: 0 };
+  let savedScroll = { savedScrollX: 0, savedScrollY: 0, heightSamples: [] };
 
-  const dims = getPrintableDimensions(options);
+  const dims = getPrintableDimensions({ ...options, paperFormat });
   const effectiveMedia = options.mediaMode === 'screen' ? 'screen' : 'print';
 
   try {
@@ -465,13 +552,14 @@ async function captureActiveTabPdf(tabId, options = {}) {
     });
     metricsOverridden = true;
 
-    // 4. Unclip full-page scroll containers, sweep lazy content, and normalize layout
+    // 4. Unclip full-page scroll containers, sweep lazy content, and probe for infinite scroll
     let layout = {
       scale: 1,
       effectiveLayoutWidth: dims.printableWidthPx,
       shiftX: 0,
       contentWidth: dims.printableWidthPx,
     };
+    let infiniteScroll = null;
 
     if (chrome.scripting) {
       try {
@@ -483,11 +571,29 @@ async function captureActiveTabPdf(tabId, options = {}) {
             buildNormalizeCss(dims.margin),
             options.declutter ? DECLUTTER_STYLE_ID : '',
             options.declutter ? DECLUTTER_CSS : '',
+            dims.printableHeightPx,
+            maxPages,
           ],
         });
         pagePrepared = true;
         if (prepResults && prepResults[0] && prepResults[0].result) {
           savedScroll = prepResults[0].result;
+        }
+
+        infiniteScroll = evaluateInfiniteScrollProbe(
+          savedScroll.heightSamples || [],
+          dims.printableHeightPx,
+        );
+        if (infiniteScroll.detected && !ignoreInfiniteScrollWarning && !maxPages) {
+          return {
+            pausedForInfiniteScroll: true,
+            infiniteScroll,
+            estimatedPages: infiniteScroll.estimatedPages,
+            debuggerDetached: true,
+            captureMode: fallbackNote ? 'cdp-fallback' : 'cdp-full-page',
+            fallbackNote: fallbackNote || undefined,
+            paperFormat,
+          };
         }
 
         // 5. Measure actual full-page visible content bounds (not just viewport!)
@@ -555,9 +661,11 @@ async function captureActiveTabPdf(tabId, options = {}) {
       metricsOverridden = false;
     }
 
-    // 9. Generate unlimited-page centered & scaled PDF via Page.printToPDF (streamed to avoid IPC size caps)
+    // 9. Generate full-document centered & scaled PDF via Page.printToPDF (streamed to avoid IPC size caps)
     const printParams = buildPrintToPdfParams({
       ...options,
+      paperFormat,
+      maxPages,
       scale: layout.scale,
       transferMode: 'ReturnAsStream',
     });
@@ -567,6 +675,12 @@ async function captureActiveTabPdf(tabId, options = {}) {
     return {
       pdfBytes,
       debuggerDetached: true,
+      captureMode: fallbackNote ? 'cdp-fallback' : 'cdp-full-page',
+      fallbackNote: fallbackNote || undefined,
+      cappedAtPages: maxPages,
+      estimatedPages: infiniteScroll ? infiniteScroll.estimatedPages : undefined,
+      infiniteScroll: infiniteScroll || undefined,
+      paperFormat,
     };
   } finally {
     // Always restore injected styles, unclipped attributes, lazy attributes, and scroll position
@@ -690,10 +804,32 @@ async function handlePushPdfRequest(payload) {
       updatedAt: Date.now(),
     });
 
-    const { pdfBytes, debuggerDetached } = await captureActiveTabPdf(
+    const captured = await captureActiveTabPdf(
       payload.tabId,
+      targetTab && targetTab.url ? targetTab.url : '',
       payload.captureOptions || {},
     );
+
+    if (captured.pausedForInfiniteScroll && captured.infiniteScroll) {
+      const warnStatus = {
+        phase: 'infinite-scroll-warning',
+        jobId,
+        tabId: payload.tabId,
+        filename: safeFilename,
+        folder: normalizedFolder,
+        debuggerDetached: true,
+        captureMode: captured.captureMode,
+        fallbackNote: captured.fallbackNote,
+        paperFormat: captured.paperFormat,
+        infiniteScroll: captured.infiniteScroll,
+        message: `Infinite-scroll feed detected (expanded ${captured.infiniteScroll.growthEvents} times to ~${captured.infiniteScroll.estimatedPages} pages).`,
+        updatedAt: Date.now(),
+      };
+      await publishStatus(warnStatus);
+      return warnStatus;
+    }
+
+    const { pdfBytes, debuggerDetached } = captured;
 
     await publishStatus({
       phase: 'uploading',
@@ -703,6 +839,10 @@ async function handlePushPdfRequest(payload) {
       folder: normalizedFolder,
       sizeBytes: pdfBytes.byteLength,
       debuggerDetached,
+      captureMode: captured.captureMode,
+      fallbackNote: captured.fallbackNote,
+      cappedAtPages: captured.cappedAtPages,
+      paperFormat: captured.paperFormat,
       message: 'Uploading...',
       updatedAt: Date.now(),
     });
@@ -724,6 +864,10 @@ async function handlePushPdfRequest(payload) {
         sizeBytes: uploadResult.sizeBytes,
         httpStatus: uploadResult.httpStatus,
         debuggerDetached,
+        captureMode: captured.captureMode,
+        fallbackNote: captured.fallbackNote,
+        cappedAtPages: captured.cappedAtPages,
+        paperFormat: captured.paperFormat,
         message: uploadResult.message,
         actionHint: uploadResult.actionHint,
         updatedAt: Date.now(),
@@ -746,6 +890,10 @@ async function handlePushPdfRequest(payload) {
       durationMs: Date.now() - startedAt,
       httpStatus: uploadResult.httpStatus,
       debuggerDetached,
+      captureMode: captured.captureMode,
+      fallbackNote: captured.fallbackNote,
+      cappedAtPages: captured.cappedAtPages,
+      paperFormat: captured.paperFormat,
       message: 'Uploaded',
       updatedAt: Date.now(),
     };

@@ -6,7 +6,7 @@ import {
   BsExclamationTriangleFill,
 } from "react-icons/bs";
 import apiservice from "../../services/api.service";
-import PopupView from "../../extension/PopupView";
+import PopupView, { type WorkbenchScenario } from "../../extension/PopupView";
 import OptionsView from "../../extension/OptionsView";
 import { loadSettings, subscribeSettings } from "../../extension/storage";
 import styles from "../../extension/Extension.module.scss";
@@ -19,8 +19,16 @@ const BUNDLE_AUTH_OPTIONS: Array<{ id: BundleAuthMode; label: string }> = [
   { id: "header", label: "Custom header" },
 ];
 
+const WORKBENCH_SCENARIOS: Array<{ id: WorkbenchScenario; label: string }> = [
+  { id: "article", label: "Multi-page article" },
+  { id: "direct-pdf", label: "Direct PDF" },
+  { id: "pdf-fallback", label: "PDF fallback (403)" },
+  { id: "infinite-scroll", label: "Infinite scroll" },
+];
+
 export default function ExtensionWorkbenchPage() {
   const [compactTab, setCompactTab] = useState<"popup" | "options">("popup");
+  const [scenario, setScenario] = useState<WorkbenchScenario>("article");
 
   const baseUrlId = useId();
   const folderId = useId();
@@ -113,7 +121,7 @@ export default function ExtensionWorkbenchPage() {
         <div>
           <h1 className="rm-page-title">PDF Pusher Extension</h1>
           <p className="rm-page-subtitle">
-            Download the pre-configured Manifest V3 Chrome extension ready for Chrome, or test uploads directly against this server below.
+            Download the pre-configured Manifest V3 Chrome extension with full-document Paper Pro/A4/Letter export, direct PDF retrieval, and infinite-scroll controls.
           </p>
         </div>
       </div>
@@ -287,13 +295,44 @@ export default function ExtensionWorkbenchPage() {
                 <span className={styles.installNum} aria-hidden="true">4</span>
                 <span>
                   Pin <strong>rmfakecloud PDF Pusher</strong> and click{" "}
-                  <strong>Push PDF</strong> on any webpage.
+                  <strong>Push PDF</strong> on any webpage or PDF tab.
                 </span>
               </li>
             </ol>
           </aside>
         </div>
       </section>
+
+      <div className={styles.scenarioBar} aria-label="Workbench capture test scenario">
+        <div className={styles.scenarioLabelGroup}>
+          <span className={styles.label} id="rmfc-workbench-scenario-label">
+            Workbench test scenario
+          </span>
+          <p className={styles.helperText}>
+            Exercise full-document capture, direct PDF retrieval, fallback mode, or infinite-scroll prompting against this live server.
+          </p>
+        </div>
+        <div
+          className={styles.segmentedGroup}
+          role="radiogroup"
+          aria-labelledby="rmfc-workbench-scenario-label"
+        >
+          {WORKBENCH_SCENARIOS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              role="radio"
+              aria-checked={scenario === item.id}
+              className={`${styles.segmentBtn} ${
+                scenario === item.id ? styles.isActive : ""
+              }`}
+              onClick={() => setScenario(item.id)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      </div>
 
       <div
         className={styles.workbenchTabs}
@@ -328,7 +367,10 @@ export default function ExtensionWorkbenchPage() {
         <div
           className={compactTab === "options" ? "d-none d-lg-block" : undefined}
         >
-          <PopupView onOpenOptions={() => setCompactTab("options")} />
+          <PopupView
+            onOpenOptions={() => setCompactTab("options")}
+            workbenchScenario={scenario}
+          />
         </div>
         <div
           className={compactTab === "popup" ? "d-none d-lg-block" : undefined}

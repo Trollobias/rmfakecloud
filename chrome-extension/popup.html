@@ -95,12 +95,45 @@
           >
             <span>
               Capture options
-              <span id="advanced-summary" class="collapsible-meta">· Full page · Auto-fit</span>
+              <span id="advanced-summary" class="collapsible-meta">· Paper Pro · Full page</span>
             </span>
             <span id="advanced-chevron" aria-hidden="true">▾</span>
           </button>
 
           <div id="advanced-panel" class="collapsible-panel hidden">
+            <div class="field-grid-2">
+              <div class="field">
+                <label for="opt-paper">Target format</label>
+                <select id="opt-paper" class="select">
+                  <option value="remarkable-paper-pro" selected>reMarkable Paper Pro</option>
+                  <option value="a4">A4 (210 x 297 mm)</option>
+                  <option value="letter">US Letter (8.5 x 11 in)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="opt-orientation">Orientation</label>
+                <select id="opt-orientation" class="select">
+                  <option value="portrait">Portrait</option>
+                  <option value="landscape">Landscape</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field">
+              <div class="label-row">
+                <label for="opt-max-pages">Page limit (optional)</label>
+                <span class="label-hint">Blank = unlimited</span>
+              </div>
+              <input
+                id="opt-max-pages"
+                type="number"
+                min="1"
+                max="500"
+                class="input mono"
+                placeholder="No limit"
+              />
+            </div>
+
             <label class="check-row">
               <input id="opt-declutter" type="checkbox" />
               <span class="check-copy">
@@ -130,28 +163,57 @@
               </select>
             </div>
 
-            <div class="field-grid-2">
-              <div class="field">
-                <label for="opt-paper">Paper size</label>
-                <select id="opt-paper" class="select">
-                  <option value="a4">A4 (210 x 297 mm)</option>
-                  <option value="letter">US Letter (8.5 x 11 in)</option>
-                  <option value="remarkable">reMarkable (157 x 209 mm)</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="opt-orientation">Orientation</label>
-                <select id="opt-orientation" class="select">
-                  <option value="portrait">Portrait</option>
-                  <option value="landscape">Landscape</option>
-                </select>
-              </div>
-            </div>
-
             <div>
               <button id="restore-capture-defaults" type="button" class="btn-text hidden">
                 Restore print defaults
               </button>
+            </div>
+          </div>
+        </div>
+
+        <div
+          id="infinite-scroll-banner"
+          class="banner warning hidden"
+          role="alert"
+          aria-live="assertive"
+        >
+          <svg class="banner-icon" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+            <path
+              fill-rule="evenodd"
+              d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495zM10 6a.75.75 0 01.75.75v3.5a.75.75 0 01-1.5 0v-3.5A.75.75 0 0110 6zm0 9a1 1 0 100-2 1 1 0 000 2z"
+              clip-rule="evenodd"
+            />
+          </svg>
+          <div class="banner-body">
+            <p class="banner-title">Infinite-scroll page detected</p>
+            <p id="inf-detail" class="banner-text">
+              This page kept expanding while scrolling. Set a page cap or capture without a limit.
+            </p>
+            <p id="inf-metrics" class="banner-text mono"></p>
+            <div class="preset-row" aria-label="Quick page cap presets">
+              <button type="button" class="preset-btn" data-cap="10">10p</button>
+              <button type="button" class="preset-btn" data-cap="25">25p</button>
+              <button type="button" class="preset-btn" data-cap="50">50p</button>
+              <input
+                id="inf-cap-input"
+                type="number"
+                min="1"
+                max="500"
+                value="20"
+                aria-label="Maximum pages"
+                class="input mono cap-input-inline"
+              />
+            </div>
+            <div class="inf-actions">
+              <button id="inf-capture-capped-btn" type="button" class="btn-primary full">
+                Capture up to 20 pages
+              </button>
+              <div class="banner-actions">
+                <button id="inf-capture-unlimited-btn" type="button" class="banner-link">
+                  Capture without limit
+                </button>
+                <button id="inf-cancel-btn" type="button" class="banner-link">Cancel</button>
+              </div>
             </div>
           </div>
         </div>
@@ -161,6 +223,7 @@
           <div class="banner-body">
             <p id="status-title" class="banner-title"></p>
             <p id="status-detail" class="banner-text"></p>
+            <p id="status-note" class="status-note-box hidden"></p>
             <p id="status-meta" class="banner-text mono hidden"></p>
             <div id="status-actions" class="banner-actions hidden">
               <button id="status-settings-btn" type="button" class="banner-link hidden">

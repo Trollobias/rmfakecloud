@@ -7,16 +7,505 @@ import {
   sanitizePdfFilename,
 } from "./storage";
 import type {
+  CaptureOptions,
   ConnectionTestResult,
   ExtensionSettings,
   ForkUploadAdaptation,
+  InfiniteScrollReport,
+  PaperFormat,
   UploadErrorDiagnostic,
   UploadPdfOptions,
   UploadPdfResult,
 } from "./types";
 
 export const CONNECTION_TEST_TIMEOUT_MS = 10_000;
-export const UPLOAD_TIMEOUT_MS = 45_000;
+export const UPLOAD_TIMEOUT_MS = 120_000;
+export const DIRECT_PDF_TIMEOUT_MS = 20_000;
+
+export interface PaperFormatSpec {
+  id: PaperFormat;
+  width: number;
+  height: number;
+  margin: number;
+  label: string;
+  shortLabel: string;
+}
+
+export const PAPER_FORMAT_SPECS: Record<PaperFormat, PaperFormatSpec> = {
+  "remarkable-paper-pro": {
+    id: "remarkable-paper-pro",
+    width: 7.08,
+    height: 9.45,
+    margin: 0.3,
+    label: "reMarkable Paper Pro (180 × 240 mm)",
+    shortLabel: "Paper Pro",
+  },
+  a4: {
+    id: "a4",
+    width: 8.27,
+    height: 11.69,
+    margin: 0.4,
+    label: "A4 (210 × 297 mm)",
+    shortLabel: "A4",
+  },
+  letter: {
+    id: "letter",
+    width: 8.5,
+    height: 11.0,
+    margin: 0.4,
+    label: "US Letter (8.5 × 11 in)",
+    shortLabel: "US Letter",
+  },
+};
+
+export interface PrintableFormatMetrics {
+  paperFormat: PaperFormat;
+  paperWidth: number;
+  paperHeight: number;
+  landscape: boolean;
+  margin: number;
+  printableWidthPx: number;
+  printableHeightPx: number;
+}
+
+export function getPrintableFormatMetrics(
+  paperFormat: PaperFormat = "remarkable-paper-pro",
+  landscape = false
+): PrintableFormatMetrics {
+  const spec =
+    PAPER_FORMAT_SPECS[paperFormat] || PAPER_FORMAT_SPECS["remarkable-paper-pro"];
+  const sheetWidth = landscape ? spec.height : spec.width;
+  const sheetHeight = landscape ? spec.width : spec.height;
+  return {
+    paperFormat: spec.id,
+    paperWidth: spec.width,
+    paperHeight: spec.height,
+    landscape,
+    margin: spec.margin,
+    printableWidthPx: Math.max(200, Math.round((sheetWidth - spec.margin * 2) * 96)),
+    printableHeightPx: Math.max(200, Math.round((sheetHeight - spec.margin * 2) * 96)),
+  };
+}
+
+export interface ContentBoundsInput {
+  hasMeasuredContent: boolean;
+  minLeft: number;
+  maxRight: number;
+  scrollWidth: number;
+}
+
+export interface CenteredPrintLayout {
+  scale: number;
+  effectiveLayoutWidth: number;
+  shiftX: number;
+  contentWidth: number;
+}
+
+/**
+ * Fits horizontal layout width cleanly into the chosen target format without
+ * clipping or off-side shifting, while allowing unlimited vertical pagination.
+ */
+export function computeCenteredPrintLayout(
+  bounds: ContentBoundsInput | null | undefined,
+  printableWidthPx: number
+): CenteredPrintLayout {
+  const targetWidth = Math.max(200, Math.round(Number(printableWidthPx) || 622));
+  const hasMeasured = Boolean(bounds?.hasMeasuredContent);
+
+  let minLeft = Number(bounds?.minLeft);
+  let maxRight = Number(bounds?.maxRight);
+  const scrollWidth = Math.max(0, Number(bounds?.scrollWidth) || 0);
+
+  if (
+    !hasMeasured ||
+    !Number.isFinite(minLeft) ||
+    !Number.isFinite(maxRight) ||
+    maxRight <= minLeft
+  ) {
+    minLeft = 0;
+    maxRight = scrollWidth > 0 ? scrollWidth : targetWidth;
+  }
+
+  const contentWidth = Math.max(1, maxRight - minLeft);
+  let scale = 1;
+  if (contentWidth > targetWidth) {
+    const rawScale = (targetWidth - 4) / contentWidth;
+    scale = Math.max(0.25, Math.min(1, Math.floor(rawScale * 1000) / 1000));
+  }
+
+  const effectiveLayoutWidth = Math.max(targetWidth, Math.floor(targetWidth / scale));
+  const targetLeft = Math.max(0, (effectiveLayoutWidth - contentWidth) / 2);
+  const rawShiftX = Math.round(targetLeft - minLeft);
+  const shiftX = Math.abs(rawShiftX) >= 4 ? rawShiftX : 0;
+
+  return {
+    scale,
+    effectiveLayoutWidth,
+    shiftX,
+    contentWidth: Math.round(contentWidth),
+  };
+}
+
+export function buildCdpPrintParams(
+  options: Partial<CaptureOptions> & {
+    scale?: number;
+    transferMode?: "ReturnAsStream" | "ReturnAsBase64";
+  } = {}
+): Record<string, unknown> {
+  const metrics = getPrintableFormatMetrics(
+    options.paperFormat || "remarkable-paper-pro",
+    Boolean(options.landscape)
+  );
+  const rawScale =
+    typeof options.scale === "number" && Number.isFinite(options.scale)
+      ? options.scale
+      : 1;
+  const scale = Math.max(0.25, Math.min(2, rawScale));
+  const maxPages =
+    typeof options.maxPages === "number" &&
+    Number.isFinite(options.maxPages) &&
+    options.maxPages >= 1
+      ? Math.min(500, Math.floor(options.maxPages))
+      : null;
+
+  return {
+    landscape: metrics.landscape,
+    displayHeaderFooter: false,
+    printBackground: options.printBackground !== false,
+    scale,
+    paperWidth: metrics.paperWidth,
+    paperHeight: metrics.paperHeight,
+    marginTop: metrics.margin,
+    marginBottom: metrics.margin,
+    marginLeft: metrics.margin,
+    marginRight: metrics.margin,
+    pageRanges: maxPages ? `1-${maxPages}` : "",
+    preferCSSPageSize: false,
+    transferMode: options.transferMode || "ReturnAsStream",
+  };
+}
+
+export function isValidPdfBytes(bytes: Uint8Array): boolean {
+  if (!bytes || bytes.byteLength < 5) return false;
+  const limit = Math.min(bytes.byteLength - 4, 1024);
+  for (let i = 0; i <= limit; i += 1) {
+    if (
+      bytes[i] === 0x25 && // %
+      bytes[i + 1] === 0x50 && // P
+      bytes[i + 2] === 0x44 && // D
+      bytes[i + 3] === 0x46 && // F
+      bytes[i + 4] === 0x2d // -
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface PdfCandidateDetection {
+  isPdf: boolean;
+  pdfUrl: string | null;
+  reason: string;
+}
+
+function parseSafeHttpUrl(raw: string): URL | null {
+  try {
+    const u = new URL(raw);
+    if (u.protocol === "http:" || u.protocol === "https:") return u;
+  } catch {
+    // invalid URL
+  }
+  return null;
+}
+
+/**
+ * Detects whether the active tab URL or embedded viewer points to a PDF binary
+ * (including signed/query PDF URLs, PDF.js / Chrome PDF viewer wrappers, and
+ * embedded <embed>/<object>/<iframe> PDF documents).
+ */
+export function detectPdfUrlCandidate(
+  pageUrl: string,
+  domHint?: { contentType?: string; embeddedPdfUrl?: string }
+): PdfCandidateDetection {
+  const trimmed = String(pageUrl || "").trim();
+
+  if (domHint?.contentType?.toLowerCase().includes("application/pdf")) {
+    const safePage = parseSafeHttpUrl(trimmed);
+    if (safePage) {
+      return {
+        isPdf: true,
+        pdfUrl: safePage.toString(),
+        reason: "Active document reports application/pdf content type.",
+      };
+    }
+  }
+
+  if (domHint?.embeddedPdfUrl) {
+    let resolvedEmbed = domHint.embeddedPdfUrl.trim();
+    if (trimmed && !/^https?:\/\//i.test(resolvedEmbed)) {
+      try {
+        resolvedEmbed = new URL(resolvedEmbed, trimmed).toString();
+      } catch {
+        // ignore invalid relative URL
+      }
+    }
+    const safeEmbed = parseSafeHttpUrl(resolvedEmbed);
+    if (safeEmbed) {
+      return {
+        isPdf: true,
+        pdfUrl: safeEmbed.toString(),
+        reason: "Embedded PDF viewer element detected in page DOM.",
+      };
+    }
+  }
+
+  if (!trimmed) {
+    return { isPdf: false, pdfUrl: null, reason: "" };
+  }
+
+  // Handle viewer URLs wrapping an encoded PDF target (e.g. pdf.js viewer.html?file=...)
+  try {
+    const parsedAny = new URL(trimmed);
+    for (const key of ["file", "pdf", "src", "url", "document"]) {
+      const val = parsedAny.searchParams.get(key);
+      if (val) {
+        const inner = parseSafeHttpUrl(val);
+        if (
+          inner &&
+          (/\.pdf$/i.test(inner.pathname) ||
+            /\/pdf\//i.test(inner.pathname) ||
+            key === "file" ||
+            key === "pdf")
+        ) {
+          return {
+            isPdf: true,
+            pdfUrl: inner.toString(),
+            reason: `PDF viewer query parameter (${key}) points to a PDF URL.`,
+          };
+        }
+      }
+    }
+  } catch {
+    return { isPdf: false, pdfUrl: null, reason: "" };
+  }
+
+  const parsed = parseSafeHttpUrl(trimmed);
+  if (!parsed) {
+    return { isPdf: false, pdfUrl: null, reason: "" };
+  }
+
+  const pathname = parsed.pathname.toLowerCase();
+  if (pathname.endsWith(".pdf")) {
+    return {
+      isPdf: true,
+      pdfUrl: parsed.toString(),
+      reason: "URL path ends with .pdf.",
+    };
+  }
+
+  // Signed / query PDF URLs (S3/GCS response-content-type, content-disposition, format=pdf, /pdf/<id>)
+  const rct = (
+    parsed.searchParams.get("response-content-type") ||
+    parsed.searchParams.get("content-type") ||
+    ""
+  ).toLowerCase();
+  const rcd = (
+    parsed.searchParams.get("response-content-disposition") || ""
+  ).toLowerCase();
+  const fmt = (
+    parsed.searchParams.get("format") ||
+    parsed.searchParams.get("type") ||
+    parsed.searchParams.get("output") ||
+    ""
+  ).toLowerCase();
+
+  if (
+    rct.includes("application/pdf") ||
+    rcd.includes(".pdf") ||
+    fmt === "pdf" ||
+    /\/pdf\/[^/]+$/i.test(parsed.pathname)
+  ) {
+    return {
+      isPdf: true,
+      pdfUrl: parsed.toString(),
+      reason: "Signed or query-parameter PDF URL detected.",
+    };
+  }
+
+  return { isPdf: false, pdfUrl: null, reason: "" };
+}
+
+export interface DirectPdfFetchResult {
+  ok: boolean;
+  pdfBytes?: Uint8Array;
+  sourceUrl: string;
+  httpStatus?: number;
+  reason?: string;
+}
+
+/**
+ * Attempts to retrieve the raw PDF binary directly from a detected PDF URL so
+ * vector text, equations, and figures are preserved without viewer chrome.
+ * Retries without credentials if a CORS wildcard host rejects credentialed fetch.
+ */
+export async function tryFetchDirectPdf(
+  pdfUrl: string,
+  options?: { fetchImpl?: typeof fetch; timeoutMs?: number }
+): Promise<DirectPdfFetchResult> {
+  const safeUrl = parseSafeHttpUrl(pdfUrl);
+  if (!safeUrl) {
+    return {
+      ok: false,
+      sourceUrl: pdfUrl,
+      reason: "Unsupported URL protocol for direct PDF retrieval.",
+    };
+  }
+
+  const fetchImpl = options?.fetchImpl || fetch;
+  const timeoutMs = options?.timeoutMs ?? DIRECT_PDF_TIMEOUT_MS;
+  const target = safeUrl.toString();
+
+  const attempt = async (credentials: RequestCredentials) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetchImpl(target, {
+        method: "GET",
+        credentials,
+        headers: {
+          Accept: "application/pdf, application/octet-stream;q=0.9, */*;q=0.1",
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        return {
+          ok: false as const,
+          httpStatus: res.status,
+          reason: `Direct PDF request returned HTTP ${res.status}`,
+        };
+      }
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (!isValidPdfBytes(buf)) {
+        return {
+          ok: false as const,
+          httpStatus: res.status,
+          reason: "Direct response did not contain valid PDF bytes",
+        };
+      }
+      return {
+        ok: true as const,
+        pdfBytes: buf,
+        httpStatus: res.status,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    const first = await attempt("include");
+    if (first.ok) {
+      return {
+        ok: true,
+        pdfBytes: first.pdfBytes,
+        sourceUrl: target,
+        httpStatus: first.httpStatus,
+      };
+    }
+    // If auth/session failed or returned an HTML login page, retry omit only on network/CORS throw
+    if (first.httpStatus === 401 || first.httpStatus === 403) {
+      return {
+        ok: false,
+        sourceUrl: target,
+        httpStatus: first.httpStatus,
+        reason: first.reason,
+      };
+    }
+    return {
+      ok: false,
+      sourceUrl: target,
+      httpStatus: first.httpStatus,
+      reason: first.reason,
+    };
+  } catch (firstErr) {
+    // CORS wildcard hosts (`Access-Control-Allow-Origin: *`) reject `credentials: "include"`
+    try {
+      const second = await attempt("omit");
+      if (second.ok) {
+        return {
+          ok: true,
+          pdfBytes: second.pdfBytes,
+          sourceUrl: target,
+          httpStatus: second.httpStatus,
+        };
+      }
+      return {
+        ok: false,
+        sourceUrl: target,
+        httpStatus: second.httpStatus,
+        reason: second.reason,
+      };
+    } catch {
+      const msg =
+        firstErr instanceof Error && firstErr.name === "AbortError"
+          ? "Direct PDF download timed out"
+          : "Direct PDF fetch blocked by CORS or network policy";
+      return {
+        ok: false,
+        sourceUrl: target,
+        reason: msg,
+      };
+    }
+  }
+}
+
+/**
+ * Evaluates document scrollHeight samples recorded across sequential scroll
+ * steps to detect dynamically expanding infinite-scroll feeds.
+ */
+export function evaluateInfiniteScrollProbe(
+  heightSamples: number[],
+  printableHeightPx: number
+): InfiniteScrollReport {
+  const cleaned = heightSamples
+    .map((h) => Math.max(0, Math.round(Number(h) || 0)))
+    .filter((h) => h > 0);
+  if (cleaned.length === 0) {
+    return {
+      detected: false,
+      growthEvents: 0,
+      initialHeightPx: 0,
+      finalHeightPx: 0,
+      estimatedPages: 1,
+    };
+  }
+
+  const initialHeightPx = cleaned[0];
+  let maxSeen = initialHeightPx;
+  let growthEvents = 0;
+  for (let i = 1; i < cleaned.length; i += 1) {
+    if (cleaned[i] - maxSeen >= 250) {
+      growthEvents += 1;
+      maxSeen = cleaned[i];
+    }
+  }
+
+  const finalHeightPx = Math.max(maxSeen, cleaned[cleaned.length - 1]);
+  const totalGrowth = finalHeightPx - initialHeightPx;
+  const growthRatio = initialHeightPx > 0 ? finalHeightPx / initialHeightPx : 1;
+  const detected =
+    growthEvents >= 2 && (growthRatio >= 1.35 || totalGrowth >= 1800);
+  const safePageHeight = Math.max(200, Math.round(printableHeightPx || 850));
+  const estimatedPages = Math.max(1, Math.ceil(finalHeightPx / safePageHeight));
+
+  return {
+    detected,
+    growthEvents,
+    initialHeightPx,
+    finalHeightPx,
+    estimatedPages,
+  };
+}
 
 export class RmfakecloudUploadError extends Error {
   readonly diagnostic: UploadErrorDiagnostic;

@@ -1,6 +1,8 @@
 import type {
   AuthMode,
   ExtensionSettings,
+  InfiniteScrollPolicy,
+  PaperFormat,
   PushJobStatus,
   ThemePreference,
 } from "./types";
@@ -21,6 +23,18 @@ const VALID_THEME_PREFS: ReadonlySet<ThemePreference> = new Set([
   "system",
   "light",
   "dark",
+]);
+
+const VALID_PAPER_FORMATS: ReadonlySet<PaperFormat> = new Set([
+  "remarkable-paper-pro",
+  "a4",
+  "letter",
+]);
+
+const VALID_INFINITE_POLICIES: ReadonlySet<InfiniteScrollPolicy> = new Set([
+  "ask",
+  "unlimited",
+  "cap",
 ]);
 
 interface ChromeStorageAreaLike {
@@ -101,6 +115,11 @@ export function getDefaultSettings(): ExtensionSettings {
     lastUsedFolder: "",
     defaultTags: "",
     themePreference: "system",
+    paperFormat: "remarkable-paper-pro",
+    landscape: false,
+    declutter: false,
+    infiniteScrollPolicy: "ask",
+    defaultMaxPages: 25,
   };
 }
 
@@ -196,6 +215,26 @@ export function coerceSettings(raw: unknown): ExtensionSettings {
     ? (obj.themePreference as ThemePreference)
     : defaults.themePreference;
 
+  const rawFormat = (obj as { paperFormat?: string }).paperFormat;
+  const coercedFormat: PaperFormat =
+    rawFormat === "remarkable"
+      ? "remarkable-paper-pro"
+      : VALID_PAPER_FORMATS.has(rawFormat as PaperFormat)
+        ? (rawFormat as PaperFormat)
+        : defaults.paperFormat;
+
+  const infiniteScrollPolicy: InfiniteScrollPolicy = VALID_INFINITE_POLICIES.has(
+    obj.infiniteScrollPolicy as InfiniteScrollPolicy
+  )
+    ? (obj.infiniteScrollPolicy as InfiniteScrollPolicy)
+    : defaults.infiniteScrollPolicy;
+
+  const rawMaxPages = Number(obj.defaultMaxPages);
+  const defaultMaxPages =
+    Number.isFinite(rawMaxPages) && rawMaxPages >= 1
+      ? Math.min(500, Math.round(rawMaxPages))
+      : defaults.defaultMaxPages;
+
   return {
     baseUrl:
       typeof obj.baseUrl === "string"
@@ -229,6 +268,13 @@ export function coerceSettings(raw: unknown): ExtensionSettings {
         ? formatTagsInput(obj.defaultTags)
         : defaults.defaultTags,
     themePreference,
+    paperFormat: coercedFormat,
+    landscape:
+      typeof obj.landscape === "boolean" ? obj.landscape : defaults.landscape,
+    declutter:
+      typeof obj.declutter === "boolean" ? obj.declutter : defaults.declutter,
+    infiniteScrollPolicy,
+    defaultMaxPages,
   };
 }
 
@@ -356,6 +402,12 @@ export async function loadPushStatus(): Promise<PushJobStatus> {
     debuggerDetached: s.debuggerDetached,
     documentId: s.documentId,
     tags: Array.isArray(s.tags) ? normalizeTagList(s.tags) : undefined,
+    paperFormat: s.paperFormat,
+    captureMode: s.captureMode,
+    fallbackNote: s.fallbackNote,
+    cappedAtPages: s.cappedAtPages,
+    estimatedPages: s.estimatedPages,
+    infiniteScroll: s.infiniteScroll,
     message: s.message,
     actionHint: s.actionHint,
   };

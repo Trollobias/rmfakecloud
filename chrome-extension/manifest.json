@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "rmfakecloud PDF Pusher",
-  "version": "1.1.0",
-  "description": "Capture the full active webpage as a centered, auto-scaled multi-page PDF using Chrome DevTools Protocol (1.3) and upload it directly to your rmfakecloud server.",
+  "version": "1.2.0",
+  "description": "Export full multi-page webpages (fitted to Paper Pro, A4, or US Letter) or retrieve direct PDFs natively with infinite-scroll controls, then upload straight to rmfakecloud.",
   "permissions": [
     "activeTab",
     "debugger",

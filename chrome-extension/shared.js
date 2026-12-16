@@ -26,9 +26,11 @@ export const DEFAULT_SETTINGS = {
 export const DEFAULT_CAPTURE_OPTIONS = {
   declutter: false,
   mediaMode: 'default', // 'default' | 'print' | 'screen'
-  paperFormat: 'a4', // 'a4' | 'letter' | 'remarkable'
+  paperFormat: 'remarkable-paper-pro', // 'remarkable-paper-pro' | 'a4' | 'letter'
   landscape: false,
   printBackground: true,
+  maxPages: null,
+  ignoreInfiniteScrollWarning: false,
 };
 
 export const IDLE_PUSH_STATUS = {
@@ -39,9 +41,20 @@ export const IDLE_PUSH_STATUS = {
 };
 
 export const PAPER_DIMENSIONS_INCHES = {
-  a4: { width: 8.27, height: 11.69, label: 'A4 (210 x 297 mm)' },
-  letter: { width: 8.5, height: 11.0, label: 'US Letter (8.5 x 11 in)' },
-  remarkable: { width: 6.18, height: 8.23, label: 'reMarkable (157 x 209 mm)' },
+  'remarkable-paper-pro': {
+    width: 7.08,
+    height: 9.45,
+    margin: 0.3,
+    label: 'reMarkable Paper Pro (180 x 240 mm)',
+  },
+  a4: { width: 8.27, height: 11.69, margin: 0.4, label: 'A4 (210 x 297 mm)' },
+  letter: { width: 8.5, height: 11.0, margin: 0.4, label: 'US Letter (8.5 x 11 in)' },
+  remarkable: {
+    width: 7.08,
+    height: 9.45,
+    margin: 0.3,
+    label: 'reMarkable Paper Pro (180 x 240 mm)',
+  },
 };
 
 const RESTRICTED_PROTOCOLS = [
@@ -314,13 +327,197 @@ export function isCapturableUrl(url) {
   }
 }
 
+/* ---------------- Direct PDF Detection & Infinite-Scroll Probe ---------------- */
+
+export function isValidPdfBytes(bytes) {
+  if (!bytes || bytes.byteLength < 5) return false;
+  const maxOffset = Math.min(bytes.byteLength - 5, 1024);
+  for (let i = 0; i <= maxOffset; i += 1) {
+    if (
+      bytes[i] === 0x25 &&
+      bytes[i + 1] === 0x50 &&
+      bytes[i + 2] === 0x44 &&
+      bytes[i + 3] === 0x46 &&
+      bytes[i + 4] === 0x2d
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function detectPdfUrlCandidate(pageUrl, domHint = null) {
+  const isHttpUrl = (candidate) => {
+    try {
+      const parsed = new URL(candidate);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  };
+
+  const trimmed = String(pageUrl || '').trim();
+  if (trimmed) {
+    try {
+      const parsed = new URL(trimmed);
+      for (const param of ['file', 'src', 'url', 'pdf']) {
+        const val = parsed.searchParams.get(param);
+        if (val && isHttpUrl(val)) {
+          const inner = new URL(val);
+          if (
+            /\.pdf$/i.test(inner.pathname) ||
+            /pdf/i.test(parsed.pathname) ||
+            /viewer/i.test(parsed.pathname)
+          ) {
+            return { isPdf: true, pdfUrl: inner.toString(), source: 'viewer-param' };
+          }
+        }
+      }
+      if (isHttpUrl(trimmed)) {
+        const pathname = parsed.pathname.toLowerCase();
+        const search = parsed.search.toLowerCase();
+        if (
+          pathname.endsWith('.pdf') ||
+          /\.pdf[/?#]/i.test(pathname) ||
+          /(?:^|[&?])(?:format|type|ext|mime)=pdf(?:&|$)/i.test(search) ||
+          /response-content-type=application%2fpdf/i.test(search) ||
+          /filename(?:%3d|=)[^&]*\.pdf/i.test(search)
+        ) {
+          return { isPdf: true, pdfUrl: trimmed, source: 'url' };
+        }
+      }
+    } catch {}
+  }
+
+  if (domHint && domHint.embeddedPdfUrl && isHttpUrl(domHint.embeddedPdfUrl)) {
+    return { isPdf: true, pdfUrl: domHint.embeddedPdfUrl, source: 'embedded-dom' };
+  }
+
+  if (
+    domHint &&
+    domHint.contentType &&
+    domHint.contentType.toLowerCase().includes('application/pdf') &&
+    isHttpUrl(trimmed)
+  ) {
+    return { isPdf: true, pdfUrl: trimmed, source: 'content-type' };
+  }
+
+  return { isPdf: false };
+}
+
+export async function tryFetchDirectPdf(pdfUrl, timeoutMs = 20_000) {
+  let parsed;
+  try {
+    parsed = new URL(pdfUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { ok: false, reason: 'Unsupported protocol for direct PDF fetch.' };
+    }
+  } catch {
+    return { ok: false, reason: 'Invalid PDF URL.' };
+  }
+
+  const attempt = async (credentials) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(parsed.toString(), {
+        method: 'GET',
+        credentials,
+        headers: { Accept: 'application/pdf,*/*;q=0.8' },
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        return {
+          ok: false,
+          httpStatus: response.status,
+          reason: `Source server returned HTTP ${response.status}`,
+        };
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (!isValidPdfBytes(bytes)) {
+        const ct = response.headers.get('content-type') || 'unknown content type';
+        return {
+          ok: false,
+          httpStatus: response.status,
+          reason: `Response did not contain PDF binary bytes (${ct})`,
+        };
+      }
+      return { ok: true, pdfBytes: bytes, httpStatus: response.status };
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        return { ok: false, reason: 'Direct PDF download timed out' };
+      }
+      return {
+        ok: false,
+        reason: err instanceof Error ? err.message : 'Blocked by CORS or network error',
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const withCreds = await attempt('include');
+  if (withCreds.ok) return withCreds;
+
+  if (!withCreds.httpStatus) {
+    const withoutCreds = await attempt('omit');
+    if (withoutCreds.ok) return withoutCreds;
+  }
+
+  return withCreds;
+}
+
+export function evaluateInfiniteScrollProbe(heightSamples, printableHeightPx) {
+  const pagePx = Math.max(400, Math.round(Number(printableHeightPx) || 850));
+  const clean = (Array.isArray(heightSamples) ? heightSamples : [])
+    .map((h) => Math.max(0, Math.round(Number(h) || 0)))
+    .filter((h) => h > 0);
+
+  if (clean.length === 0) {
+    return {
+      detected: false,
+      growthEvents: 0,
+      initialHeightPx: 0,
+      finalHeightPx: 0,
+      estimatedPages: 1,
+    };
+  }
+
+  const initialHeightPx = clean[0];
+  let runningMax = clean[0];
+  let growthEvents = 0;
+
+  for (let i = 1; i < clean.length; i += 1) {
+    if (clean[i] - runningMax >= 300) {
+      growthEvents += 1;
+      runningMax = clean[i];
+    } else if (clean[i] > runningMax) {
+      runningMax = clean[i];
+    }
+  }
+
+  const totalGrowthPx = runningMax - initialHeightPx;
+  const growthRatio = initialHeightPx > 0 ? runningMax / initialHeightPx : 1;
+  const detected =
+    growthEvents >= 2 && (growthRatio >= 1.35 || totalGrowthPx >= 1800);
+
+  return {
+    detected,
+    growthEvents,
+    initialHeightPx,
+    finalHeightPx: runningMax,
+    estimatedPages: Math.max(1, Math.ceil(runningMax / pagePx)),
+  };
+}
+
 /* ---------------- CDP Print & Upload Helpers ---------------- */
 
 export function getPrintableDimensions(options = {}) {
-  const paperFormat = options.paperFormat || 'a4';
-  const dims = PAPER_DIMENSIONS_INCHES[paperFormat] || PAPER_DIMENSIONS_INCHES.a4;
+  const paperFormat = options.paperFormat || 'remarkable-paper-pro';
+  const dims =
+    PAPER_DIMENSIONS_INCHES[paperFormat] || PAPER_DIMENSIONS_INCHES['remarkable-paper-pro'];
   const landscape = Boolean(options.landscape);
-  const margin = paperFormat === 'remarkable' ? 0.3 : 0.4;
+  const margin = typeof dims.margin === 'number' ? dims.margin : 0.4;
   const sheetWidth = landscape ? dims.height : dims.width;
   const sheetHeight = landscape ? dims.width : dims.height;
   const printableWidthPx = Math.max(200, Math.round((sheetWidth - margin * 2) * 96));
@@ -342,7 +539,7 @@ export function getPrintableDimensions(options = {}) {
  * without being clipped or shifted to one side.
  */
 export function computeCenteredPrintLayout(bounds, printableWidthPx) {
-  const targetWidth = Math.max(200, Math.round(Number(printableWidthPx) || 717));
+  const targetWidth = Math.max(200, Math.round(Number(printableWidthPx) || 622));
   const hasMeasured = Boolean(bounds && bounds.hasMeasuredContent);
 
   let minLeft = Number(bounds && bounds.minLeft);
@@ -379,6 +576,10 @@ export function buildPrintToPdfParams(options = {}) {
   const rawScale =
     typeof options.scale === 'number' && Number.isFinite(options.scale) ? options.scale : 1;
   const scale = Math.max(0.25, Math.min(2, rawScale));
+  const maxPages =
+    typeof options.maxPages === 'number' && Number.isFinite(options.maxPages) && options.maxPages >= 1
+      ? Math.min(500, Math.floor(options.maxPages))
+      : null;
 
   return {
     landscape,
@@ -391,7 +592,7 @@ export function buildPrintToPdfParams(options = {}) {
     marginBottom: margin,
     marginLeft: margin,
     marginRight: margin,
-    pageRanges: '',
+    pageRanges: maxPages ? `1-${maxPages}` : '',
     preferCSSPageSize: false,
     transferMode: options.transferMode || 'ReturnAsStream',
   };

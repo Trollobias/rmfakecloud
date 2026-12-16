@@ -7,6 +7,7 @@ import {
 } from "react-icons/bs";
 import { useTheme } from "../common/useTheme";
 import {
+  PAPER_FORMAT_SPECS,
   testRmfakecloudConnection,
   validateServerBaseUrl,
 } from "./pipeline";
@@ -27,6 +28,8 @@ import type {
   AuthMode,
   ConnectionTestResult,
   ExtensionSettings,
+  InfiniteScrollPolicy,
+  PaperFormat,
   ThemePreference,
 } from "./types";
 import styles from "./Extension.module.scss";
@@ -44,6 +47,18 @@ const THEME_OPTIONS: Array<{ id: ThemePreference; label: string }> = [
   { id: "dark", label: "Dark" },
 ];
 
+const PAPER_FORMAT_OPTIONS: Array<{ id: PaperFormat; label: string }> = [
+  { id: "remarkable-paper-pro", label: "Paper Pro" },
+  { id: "a4", label: "A4" },
+  { id: "letter", label: "US Letter" },
+];
+
+const INFINITE_SCROLL_OPTIONS: Array<{ id: InfiniteScrollPolicy; label: string }> = [
+  { id: "ask", label: "Warn & ask" },
+  { id: "unlimited", label: "No limit" },
+  { id: "cap", label: "Auto-cap" },
+];
+
 export default function OptionsView() {
   const { setTheme } = useTheme();
 
@@ -55,6 +70,7 @@ export default function OptionsView() {
   const authHeaderNameId = useId();
   const basicUserId = useId();
   const basicPassId = useId();
+  const defaultCapId = useId();
 
   const [draft, setDraft] = useState<ExtensionSettings>(getDefaultSettings);
   const [basicUser, setBasicUser] = useState("");
@@ -90,6 +106,11 @@ export default function OptionsView() {
         lastUsedFolder: updated.lastUsedFolder,
         rememberLastFolder: updated.rememberLastFolder,
         themePreference: updated.themePreference,
+        paperFormat: updated.paperFormat,
+        landscape: updated.landscape,
+        declutter: updated.declutter,
+        infiniteScrollPolicy: updated.infiniteScrollPolicy,
+        defaultMaxPages: updated.defaultMaxPages,
       }));
     });
 
@@ -98,6 +119,11 @@ export default function OptionsView() {
       unsub();
     };
   }, []);
+
+  const flashImmediateNote = (note: string) => {
+    setImmediateNote(note);
+    setTimeout(() => setImmediateNote(""), 2200);
+  };
 
   const getEffectiveDraft = (): ExtensionSettings => {
     const token =
@@ -115,6 +141,7 @@ export default function OptionsView() {
       defaultTags: formatTagsInput(draft.defaultTags),
       authHeaderName: sanitizeHeaderName(draft.authHeaderName),
       authToken: token,
+      defaultMaxPages: Math.max(1, Math.min(500, Math.floor(draft.defaultMaxPages || 20))),
     };
   };
 
@@ -154,12 +181,55 @@ export default function OptionsView() {
     const nextVal = !draft.rememberLastFolder;
     setDraft((prev) => ({ ...prev, rememberLastFolder: nextVal }));
     await patchSettings({ rememberLastFolder: nextVal });
-    setImmediateNote(
+    flashImmediateNote(
       nextVal
-        ? "Remember last folder enabled immediately."
-        : "Remember last folder disabled immediately."
+        ? "Remember last folder enabled."
+        : "Remember last folder disabled."
     );
-    setTimeout(() => setImmediateNote(""), 2200);
+  };
+
+  const handlePaperFormatChange = async (format: PaperFormat) => {
+    setDraft((prev) => ({ ...prev, paperFormat: format }));
+    await patchSettings({ paperFormat: format });
+    flashImmediateNote(`Default page format set to ${PAPER_FORMAT_SPECS[format].shortLabel}.`);
+  };
+
+  const handleToggleDeclutter = async () => {
+    const nextVal = !draft.declutter;
+    setDraft((prev) => ({ ...prev, declutter: nextVal }));
+    await patchSettings({ declutter: nextVal });
+    flashImmediateNote(
+      nextVal ? "Declutter enabled by default." : "Declutter disabled by default."
+    );
+  };
+
+  const handleOrientationChange = async (nextLandscape: boolean) => {
+    setDraft((prev) => ({ ...prev, landscape: nextLandscape }));
+    await patchSettings({ landscape: nextLandscape });
+    flashImmediateNote(
+      nextLandscape ? "Default orientation set to Landscape." : "Default orientation set to Portrait."
+    );
+  };
+
+  const handleInfiniteScrollPolicyChange = async (policy: InfiniteScrollPolicy) => {
+    setDraft((prev) => ({ ...prev, infiniteScrollPolicy: policy }));
+    await patchSettings({ infiniteScrollPolicy: policy });
+    flashImmediateNote(
+      policy === "ask"
+        ? "Infinite-scroll feeds will pause and ask."
+        : policy === "cap"
+          ? `Infinite-scroll feeds will cap at ${draft.defaultMaxPages} pages.`
+          : "Infinite-scroll feeds will capture without a limit."
+    );
+  };
+
+  const handleDefaultMaxPagesChange = async (raw: string) => {
+    const parsed = Number.parseInt(raw, 10);
+    const clamped = Number.isFinite(parsed)
+      ? Math.max(1, Math.min(500, parsed))
+      : 20;
+    setDraft((prev) => ({ ...prev, defaultMaxPages: clamped }));
+    await patchSettings({ defaultMaxPages: clamped });
   };
 
   const handleThemePreferenceChange = async (pref: ThemePreference) => {
@@ -175,8 +245,7 @@ export default function OptionsView() {
       setTheme(prefersDark ? "dark" : "light");
     }
 
-    setImmediateNote(`Theme preference set to ${pref}.`);
-    setTimeout(() => setImmediateNote(""), 2200);
+    flashImmediateNote(`Theme preference set to ${pref}.`);
   };
 
   const handleReset = async () => {
@@ -205,9 +274,9 @@ export default function OptionsView() {
     >
       <div className={styles.cardHeader}>
         <div>
-          <h2 className={styles.cardTitle}>Connection &amp; Auth Options</h2>
+          <h2 className={styles.cardTitle}>Connection &amp; Capture Options</h2>
           <p className={styles.cardSubtitle}>
-            Configure your self-hosted rmfakecloud endpoint and authentication protocol.
+            Configure your self-hosted rmfakecloud endpoint, authentication, and default multi-page export settings.
           </p>
         </div>
       </div>
@@ -521,6 +590,153 @@ export default function OptionsView() {
       )}
 
       <div className={styles.immediateSection}>
+        <div className={styles.twoColInputs}>
+          <div className={styles.fieldGroup} style={{ marginBottom: 0 }}>
+            <span className={styles.label} id="rmfc-default-format-label">
+              Default capture format
+            </span>
+            <p className={styles.helperText}>
+              Fits horizontal width and centers multi-page exports automatically.
+            </p>
+            <div
+              className={styles.segmentedGroupThree}
+              role="radiogroup"
+              aria-labelledby="rmfc-default-format-label"
+            >
+              {PAPER_FORMAT_OPTIONS.map((opt) => {
+                const active = draft.paperFormat === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    className={`${styles.segmentBtn} ${active ? styles.isActive : ""}`}
+                    onClick={() => handlePaperFormatChange(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className={styles.fieldGroup} style={{ marginBottom: 0 }}>
+            <span className={styles.label} id="rmfc-default-orient-label">
+              Default orientation
+            </span>
+            <p className={styles.helperText}>
+              Applies to full-page Chrome captures (direct PDFs keep original size).
+            </p>
+            <div
+              className={styles.segmentedGroupTwo}
+              role="radiogroup"
+              aria-labelledby="rmfc-default-orient-label"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={!draft.landscape}
+                className={`${styles.segmentBtn} ${!draft.landscape ? styles.isActive : ""}`}
+                onClick={() => handleOrientationChange(false)}
+              >
+                Portrait
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={draft.landscape}
+                className={`${styles.segmentBtn} ${draft.landscape ? styles.isActive : ""}`}
+                onClick={() => handleOrientationChange(true)}
+              >
+                Landscape
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className={styles.twoColInputs}>
+          <div className={styles.fieldGroup} style={{ marginBottom: 0 }}>
+            <span className={styles.label} id="rmfc-inf-policy-label">
+              Infinite-scroll handling
+            </span>
+            <p className={styles.helperText}>
+              Controls behavior when a page keeps growing during the pre-capture scroll pass.
+            </p>
+            <div
+              className={styles.segmentedGroupThree}
+              role="radiogroup"
+              aria-labelledby="rmfc-inf-policy-label"
+            >
+              {INFINITE_SCROLL_OPTIONS.map((opt) => {
+                const active = draft.infiniteScrollPolicy === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    className={`${styles.segmentBtn} ${active ? styles.isActive : ""}`}
+                    onClick={() => handleInfiniteScrollPolicyChange(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className={styles.fieldGroup} style={{ marginBottom: 0 }}>
+            <label htmlFor={defaultCapId} className={styles.label}>
+              Default page cap
+            </label>
+            <p className={styles.helperText}>
+              Suggested cap when infinite scroll is detected or auto-cap is enabled.
+            </p>
+            <div className={styles.capInputRow}>
+              <Form.Control
+                id={defaultCapId}
+                type="number"
+                min={1}
+                max={500}
+                value={draft.defaultMaxPages}
+                onChange={(e) => handleDefaultMaxPagesChange(e.target.value)}
+                className={styles.compactNumberInput}
+              />
+              <span className={styles.helperText}>pages (1–500)</span>
+            </div>
+          </div>
+        </div>
+
+        <div className={styles.toggleRow}>
+          <div>
+            <div className={styles.label} id="rmfc-declutter-label">
+              Declutter pages by default
+            </div>
+            <p className={styles.helperText}>
+              Hides navigation bars, sidebars, ads, and cookie banners during capture.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-labelledby="rmfc-declutter-label"
+            aria-checked={draft.declutter}
+            className={styles.toggleSwitch}
+            onClick={handleToggleDeclutter}
+          >
+            <span>{draft.declutter ? "On" : "Off"}</span>
+            <span
+              className={`${styles.toggleTrack} ${
+                draft.declutter ? styles.isOn : ""
+              }`}
+              aria-hidden="true"
+            >
+              <span className={styles.toggleThumb} />
+            </span>
+          </button>
+        </div>
+
         <div className={styles.toggleRow}>
           <div>
             <div className={styles.label} id="rmfc-remember-folder-label">

@@ -2,6 +2,36 @@ export type AuthMode = "bearer" | "cookie" | "header" | "basic";
 
 export type ThemePreference = "system" | "light" | "dark";
 
+export type PaperFormat = "remarkable-paper-pro" | "a4" | "letter";
+
+export type CaptureMode = "cdp-full-page" | "direct-pdf" | "cdp-fallback";
+
+export type InfiniteScrollPolicy = "ask" | "unlimited" | "cap";
+
+export interface CaptureOptions {
+  paperFormat: PaperFormat;
+  landscape: boolean;
+  declutter: boolean;
+  printBackground: boolean;
+  mediaMode: "print" | "screen";
+  /**
+   * Optional maximum page cap. `null` or `undefined` means unlimited pages.
+   */
+  maxPages?: number | null;
+  /**
+   * When true, proceed even if infinite scroll is detected without pausing for confirmation.
+   */
+  ignoreInfiniteScrollWarning?: boolean;
+}
+
+export interface InfiniteScrollReport {
+  detected: boolean;
+  growthEvents: number;
+  initialHeightPx: number;
+  finalHeightPx: number;
+  estimatedPages: number;
+}
+
 export interface ExtensionSettings {
   baseUrl: string;
   uploadPath: string;
@@ -13,11 +43,17 @@ export interface ExtensionSettings {
   lastUsedFolder: string;
   defaultTags: string;
   themePreference: ThemePreference;
+  paperFormat: PaperFormat;
+  landscape: boolean;
+  declutter: boolean;
+  infiniteScrollPolicy: InfiniteScrollPolicy;
+  defaultMaxPages: number;
 }
 
 export type PushJobPhase =
   | "idle"
   | "capturing"
+  | "infinite-scroll-warning"
   | "uploading"
   | "uploaded"
   | "error";
@@ -34,6 +70,12 @@ export interface PushJobStatus {
   debuggerDetached?: boolean;
   documentId?: string;
   tags?: string[];
+  paperFormat?: PaperFormat;
+  captureMode?: CaptureMode;
+  fallbackNote?: string;
+  cappedAtPages?: number | null;
+  estimatedPages?: number;
+  infiniteScroll?: InfiniteScrollReport;
   message?: string;
   actionHint?: string;
 }
